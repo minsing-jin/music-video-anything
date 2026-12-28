@@ -1,0 +1,6 @@
+{
+  "name": "music-video-anything",
+  "version": "0.1.0",
+  "description": "Edit existing user footage and a song into a beat-locked, story-driven music video using reference-video editing grammar.",
+  "skills": "./skills/music-video-anything"
+}

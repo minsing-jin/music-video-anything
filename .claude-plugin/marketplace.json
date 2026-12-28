@@ -1,0 +1,21 @@
+{
+  "name": "music-video-anything",
+  "owner": {
+    "name": "music-video-anything"
+  },
+  "metadata": {
+    "description": "Edit existing footage + song + optional reference video into beat-locked, story-driven music videos (3 director cuts + FCPXML/EDL/OTIO) with zero AI video generation cost.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "music-video-anything",
+      "source": "./",
+      "description": "Reference-driven AI music video editing skill & deterministic mva-engine CLI.",
+      "version": "0.1.0",
+      "skills": [
+        "./skills/music-video-anything"
+      ]
+    }
+  ]
+}

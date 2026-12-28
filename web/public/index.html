@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>1-Cup MV</title>
+  <meta name="theme-color" content="#09090b">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="/" id="wordmark">1-Cup MV</a>
+    <button type="button" class="link" id="demo-btn">샘플로 바로 해보기</button>
+  </header>
+
+  <main>
+    <div class="banner" id="banner" role="alert" hidden>
+      <span id="banner-text"></span>
+      <button type="button" class="banner-close" id="banner-close" aria-label="닫기">×</button>
+    </div>
+
+    <!-- 1. Composer -->
+    <section class="view composer" id="view-composer">
+      <form id="form" novalidate>
+        <div class="field">
+          <div class="label"><span class="num">1</span>내 영상 클립</div>
+          <div class="drop drop-lg" id="drop-clips" role="button" tabindex="0" aria-label="영상 클립 선택">
+            <div class="drop-main">영상을 끌어다 놓거나 눌러서 선택</div>
+            <div class="drop-sub">여러 개 가능</div>
+          </div>
+          <input type="file" id="input-clips" accept="video/*" multiple hidden>
+          <div class="filebox" id="clips-box" hidden>
+            <div class="filebox-head">
+              <span id="clips-count"></span>
+              <span class="filebox-actions">
+                <button type="button" class="link" id="clips-add">추가</button>
+                <button type="button" class="link" id="clips-clear">지우기</button>
+              </span>
+            </div>
+            <ul class="files" id="clips-list"></ul>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label"><span class="num">2</span>노래</div>
+          <div class="drop drop-row" id="drop-music" role="button" tabindex="0" aria-label="노래 선택">
+            <span class="drop-main" id="music-text">MP3 · WAV를 끌어다 놓거나 눌러서 선택</span>
+            <button type="button" class="link" id="music-clear" hidden>지우기</button>
+          </div>
+          <input type="file" id="input-music" accept="audio/*,.mp3,.wav,.m4a,.flac" hidden>
+        </div>
+
+        <div class="field">
+          <div class="label"><span class="num">3</span>스타일</div>
+          <div class="chips" id="chips" role="radiogroup" aria-label="스타일">
+            <span class="chips-loading">불러오는 중…</span>
+          </div>
+          <input type="file" id="input-ref" accept="video/*" hidden>
+        </div>
+
+        <details class="more">
+          <summary>세부 설정</summary>
+          <div class="more-body">
+            <div class="row">
+              <span class="row-label">화면 비율</span>
+              <div class="seg" id="aspect" role="radiogroup" aria-label="화면 비율">
+                <button type="button" role="radio" aria-checked="true" data-v="16:9" class="on">16:9</button>
+                <button type="button" role="radio" aria-checked="false" data-v="9:16">9:16</button>
+                <button type="button" role="radio" aria-checked="false" data-v="1:1">1:1</button>
+              </div>
+            </div>
+            <label class="row">
+              <span class="row-label">제목</span>
+              <input type="text" id="title" placeholder="My MV" maxlength="80" autocomplete="off">
+            </label>
+            <label class="row">
+              <span class="row-label">한 줄 분위기</span>
+              <input type="text" id="story" placeholder="예: 노을 지는 퇴근길, 밤이 되며 터지는 리듬" maxlength="200" autocomplete="off">
+            </label>
+          </div>
+        </details>
+
+        <button type="submit" class="cta" id="submit">뮤직비디오 만들기</button>
+      </form>
+    </section>
+
+    <!-- 2. Progress -->
+    <section class="view progress" id="view-progress" hidden>
+      <div class="pulse" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="progress-stage" id="progress-stage" aria-live="polite">준비 중</div>
+      <div class="bar" aria-hidden="true"><span></span></div>
+    </section>
+
+    <!-- 3. Result -->
+    <section class="view result" id="view-result" hidden>
+      <div class="tabs" id="tabs" role="tablist"></div>
+      <div class="stage" id="stage">
+        <video id="player" controls playsinline preload="auto"></video>
+      </div>
+      <div class="timeline" id="timeline" aria-hidden="true"></div>
+      <div class="meta" id="meta"></div>
+
+      <div class="actions">
+        <div class="actions-left">
+          <button type="button" class="btn" id="reroll">다시 뽑기</button>
+          <button type="button" class="link" id="restart">← 새로 만들기</button>
+        </div>
+        <div class="actions-right">
+          <button type="button" class="btn primary" id="unlock-open" hidden>저장하기 · ₩3,900</button>
+          <details class="menu" id="menu" hidden>
+            <summary>편집 파일</summary>
+            <div class="menu-pop" id="menu-pop"></div>
+          </details>
+          <a class="btn primary" id="save" href="#" hidden>MP4 저장</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="unlock-dialog">
+    <form method="dialog" class="unlock">
+      <div class="unlock-title">고화질로 저장하기</div>
+      <div class="unlock-sub">워터마크 없는 1080p MP4 + 편집 파일</div>
+      <button type="button" class="pay" data-provider="toss_kr">
+        <span>토스로 결제</span><b>₩3,900</b>
+      </button>
+      <button type="button" class="pay" data-provider="paddle_global">
+        <span>해외 카드 · Global</span><b>$4.99</b>
+      </button>
+      <button type="submit" class="link unlock-cancel">닫기</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
