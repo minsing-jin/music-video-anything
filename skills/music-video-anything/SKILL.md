@@ -32,17 +32,16 @@ mva presets
 ---
 
 ## 6-Step Directing Workflow
-
-### Step 1 — Intake
-Gather (or infer from the user's prompt):
-- `clips_dir`: folder of existing `.mp4` / `.mov` / `.mkv` footage
-- `music_path`: song `.mp3` / `.wav`
-- `reference`: optional reference video file path OR one of the built-in presets (`kpop_hype_drop`, `indie_cinema_film`, `tokyo_night_vlog`, `amv_flash_velocity`, `retro_nostalgia_tape`)
-- `story`: optional 1-sentence mood/narrative arc (e.g., *"Quiet summer goodbye turning into a hopeful midnight run"*)
-- `aspect`: `16:9` (YouTube/landscape), `9:16` (Shorts/Reels/TikTok), or `1:1`
-- `duration`: full song or highlight cut (e.g., `30` seconds)
-
-### Step 2 — Analyze Song & Reverse-Engineer Reference
+### Step 1 — 30-Second Director Interview (Extract Tacit Creative Intent)
+Great re-edited MVs fail when the agent guesses the user's hidden taste. Before planning, gather (or quickly ask in 4 concise bullets — never a long questionnaire):
+1. **Assets**: `clips_dir`, `music_path` (file or YouTube URL), optional `reference` (file/URL or preset).
+2. **Tone (`--tone`)**:
+   - `cinematic` (진지/감성/시네마)
+   - `ironic_meme` (병맛/아이러니/마이콜·Bully Maguire식 반전 웃음)
+   - `dance_hype` (신나는 댄스 루프/2비트 핑퐁 바운스/Toca Toca식)
+3. **Chorus Hero Motif (`--hero-clip`)**: Which 1 clip should become the unforgettable visual anchor that returns on every chorus/drop? (If user isn't sure, suggest the top clean dance clip after Step 3.)
+4. **Original Clip Voice (`--no-clip-audio` vs default ON)**: Keep 1–1.5s of iconic original shout/laugh right before the beat drop with `-11dB` song ducking, or pure music only?
+5. Optional: 1–2 specific **lyric punchlines** they want matched literally or ironically + `aspect` (`16:9` / `9:16` / `1:1`) & `duration`.
 ```bash
 mva analyze-audio <music_path> -o work/audio_map.json
 # With a local reference video:

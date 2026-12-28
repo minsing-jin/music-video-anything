@@ -18,6 +18,7 @@ const SECTION_COLORS = {
 };
 const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg)$/i;
+const TONE_LABELS = { cinematic: "멋있게", ironic_meme: "웃기게 · 밈", dance_hype: "댄스 루프" };
 
 const state = {
   clips: [],
@@ -25,6 +26,8 @@ const state = {
   reference: null,
   preset: null,
   aspect: "16:9",
+  tone: "cinematic",
+  heroClip: null, // File marked ★ 후렴
   presets: [],
   job: null, // latest job from server
   doneJob: null, // latest job with a manifest
@@ -123,6 +126,7 @@ function addClips(files) {
 }
 
 function renderClips() {
+  if (state.heroClip && !state.clips.includes(state.heroClip)) state.heroClip = null;
   const has = state.clips.length > 0;
   $("drop-clips").hidden = has;
   $("clips-box").hidden = !has;
@@ -151,7 +155,22 @@ function renderClips() {
         state.clips.splice(i, 1);
         renderClips();
       });
-      right.append(size, x);
+      if (state.clips.length >= 2) {
+        const picked = state.heroClip === file;
+        const star = document.createElement("button");
+        star.type = "button";
+        star.className = "star";
+        star.setAttribute("aria-pressed", String(picked));
+        star.setAttribute("aria-label", `${file.name} 후렴 대표 컷`);
+        star.textContent = picked ? "★ 후렴" : "☆ 후렴";
+        star.addEventListener("click", () => {
+          state.heroClip = picked ? null : file;
+          renderClips();
+        });
+        right.append(star, size, x);
+      } else {
+        right.append(size, x);
+      }
       li.append(name, right);
       return li;
     }),
@@ -343,6 +362,17 @@ $("aspect").addEventListener("click", (e) => {
   }
 });
 
+$("tone").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-v]");
+  if (!btn) return;
+  state.tone = btn.dataset.v;
+  for (const b of $("tone").querySelectorAll("button")) {
+    const on = b === btn;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-checked", String(on));
+  }
+});
+
 /* ---------- job start ---------- */
 
 function setProgress(text, percent = null) {
@@ -392,6 +422,10 @@ function composerValues() {
     title: $("title").value.trim() || "My MV",
     story: $("story").value.trim(),
     aspect: state.aspect,
+    tone: state.tone,
+    heroClip: state.heroClip ? state.heroClip.name : undefined,
+    keepClipAudio: $("keep-audio").checked,
+    microLoops: $("micro-loops").checked,
   };
 }
 
@@ -417,6 +451,10 @@ $("form").addEventListener("submit", (e) => {
   form.append("title", v.title);
   form.append("story", v.story);
   form.append("aspect", v.aspect);
+  form.append("tone", v.tone);
+  if (v.heroClip) form.append("heroClip", v.heroClip);
+  form.append("keepClipAudio", String(v.keepClipAudio));
+  form.append("microLoops", String(v.microLoops));
 
   state.doneJob = null;
   startJob(() => uploadJob(form));
@@ -430,6 +468,10 @@ $("demo-btn").addEventListener("click", () => {
       title: $("title").value.trim() || undefined,
       story: v.story || undefined,
       aspect: v.aspect,
+      tone: v.tone,
+      heroClip: v.heroClip,
+      keepClipAudio: v.keepClipAudio,
+      microLoops: v.microLoops,
       preset: state.preset ?? undefined,
       useDemoReference: false,
     }),
@@ -568,7 +610,10 @@ function selectCut(index, keepPlace) {
   );
 
   renderTimeline(cut);
-  $("meta").textContent = `${Math.round(cut.bpm)} BPM · ${cut.segment_count}컷 · ${cut.duration.toFixed(1)}초`;
+  const crafted = cut.segments.some((s) => s.is_hero_motif || s.punch_in_audio || s.loop_mode === "ping_pong");
+  const toneTag = crafted ? TONE_LABELS[job.tone] : null;
+  $("meta").textContent =
+    `${Math.round(cut.bpm)} BPM · ${cut.segment_count}컷 · ${cut.duration.toFixed(1)}초` + (toneTag ? ` · ${toneTag}` : "");
   $("save").href = fileUrl(job, cut, "mp4", true);
 
   $("menu-pop").replaceChildren(

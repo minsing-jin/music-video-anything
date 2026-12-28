@@ -1,4 +1,6 @@
-"""Core Pydantic data models (v3 — generalized Vocal/Lyric/ShotRole/SyncMode MV architecture)."""
+"""Core Pydantic data models (v4 — Viral Re-Edit MV: Phase-Lock, Flow Match-Cuts, Hero Motifs,
+Micro-Loops, Diegetic Audio Punch-Ins, Broadcast Clutter Score, and Tone/Kuleshov Directing).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +15,8 @@ ColorTemp = Literal["warm", "cool", "neutral"]
 ShotSize = Literal["closeup", "medium", "wide"]
 ShotRole = Literal["performer_vocal", "dance_rhythm", "reaction_cutaway", "establishing_wide"]
 SyncMode = Literal["phrase_sync", "hybrid_sync", "ai_lipsync_ready"]
+ToneMode = Literal["cinematic", "ironic_meme", "dance_hype"]
+LoopMode = Literal["none", "ping_pong", "forward_loop"]
 MotionPreset = Literal["none", "push_in", "pull_out", "punch_beat", "pan_right"]
 AspectRatio = Literal["16:9", "9:16", "1:1"]
 
@@ -108,11 +112,17 @@ class ClipWindow(BaseModel):
     start: float = Field(ge=0.0)
     end: float = Field(gt=0.0)
     peak_time: float = Field(default=0.0, ge=0.0)
+    motion_beats: list[float] = Field(default_factory=list)
+    entry_flow_xy: list[float] = Field(default_factory=lambda: [0.0, 0.0])
+    exit_flow_xy: list[float] = Field(default_factory=lambda: [0.0, 0.0])
     motion_score: float = Field(ge=0.0, le=1.0)
     periodicity_score: float = Field(default=0.0, ge=0.0, le=1.0)
     estimated_motion_bpm: float = Field(default=0.0, ge=0.0)
     speech_activity: float = Field(default=0.0, ge=0.0, le=1.0)
     mouth_activity: float = Field(default=0.0, ge=0.0, le=1.0)
+    audio_hook_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    clutter_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    semantic_tags: list[str] = Field(default_factory=list)
     shot_role: ShotRole = "reaction_cutaway"
     sharpness: float = Field(ge=0.0, le=1.0)
     brightness: float = Field(ge=0.0, le=1.0)
@@ -136,6 +146,7 @@ class IndexedClip(BaseModel):
     saturation: float = Field(ge=0.0, le=1.0)
     motion_score: float = Field(ge=0.0, le=1.0)
     peak_motion_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    clutter_score: float = Field(default=0.0, ge=0.0, le=1.0)
     action_peaks: list[float] = Field(default_factory=list)
     crop_box: CropBox = Field(default_factory=CropBox)
     face_score: float = Field(ge=0.0, le=1.0)
@@ -155,6 +166,7 @@ class ClipIndex(BaseModel):
     total_source_duration: float
     clips: list[IndexedClip] = Field(default_factory=list)
 
+
 class TimelineSegment(BaseModel):
     index: int
     section: SectionLabel
@@ -172,9 +184,16 @@ class TimelineSegment(BaseModel):
     look: ColorLook = "neutral"
     crop_box: CropBox = Field(default_factory=CropBox)
     speed: float = Field(default=1.0, ge=0.75, le=1.35)
+    loop_mode: LoopMode = "none"
+    loop_cycle_sec: float = Field(default=0.0, ge=0.0)
+    punch_in_audio: bool = False
+    punch_in_gain_db: float = Field(default=-2.0, ge=-24.0, le=6.0)
+    is_hero_motif: bool = False
+    phase_locked: bool = False
     shot_role: ShotRole = "performer_vocal"
     shot_size: ShotSize = "medium"
     luma_offset: float = Field(default=0.0, ge=-0.18, le=0.18)
+    clutter_score: float = Field(default=0.0, ge=0.0, le=1.0)
     has_vocal: bool = False
     lyric_text: str = ""
     action_peak_offset: float = Field(default=0.0, ge=0.0)
@@ -191,13 +210,15 @@ class TitleCard(BaseModel):
 
 
 class TimelineIR(BaseModel):
-    schema_version: str = "2.1"
+    schema_version: str = "3.0"
     project_name: str
     variant_id: str
     variant_title: str
     variant_tagline: str
     director_style: str
+    tone: ToneMode = "cinematic"
     sync_mode: SyncMode = "phrase_sync"
+    hero_clip_id: str | None = None
     aspect: AspectRatio = "16:9"
     width: int = 1920
     height: int = 1080
@@ -223,6 +244,7 @@ class ValidationReport(BaseModel):
     total_duration: float = 0.0
     unique_clips_used: int = 0
     beat_aligned_ratio: float = 0.0
+
 
 class RenderQAReport(BaseModel):
     ok: bool

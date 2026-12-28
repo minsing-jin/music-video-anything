@@ -25,6 +25,10 @@ interface JobRecord {
   story: string;
   aspect: string;
   preset: string;
+  tone: string;
+  heroClip?: string;
+  keepClipAudio: boolean;
+  microLoops: boolean;
   hasCustomRef: boolean;
   seed: number;
   rerollCount: number;
@@ -108,9 +112,20 @@ async function executeJob(job: JobRecord, previewMode = true): Promise<void> {
       "3",
       "--seed",
       String(job.seed),
+      "--tone",
+      job.tone || "cinematic",
       "--out",
       job.paths.outDir,
     ];
+    if (job.heroClip) {
+      args.push("--hero-clip", job.heroClip);
+    }
+    if (!job.keepClipAudio) {
+      args.push("--no-clip-audio");
+    }
+    if (!job.microLoops) {
+      args.push("--no-micro-loops");
+    }
     if (job.paths.refPath) {
       args.push("--reference", job.paths.refPath);
     } else {
@@ -119,7 +134,6 @@ async function executeJob(job: JobRecord, previewMode = true): Promise<void> {
     if (previewMode) {
       args.push("--preview", "--watermark", "1-Cup MV Preview · Unlock 1080p + NLE");
     }
-
     job.stage = "Indexing clips & directing 3 beat-locked MV cuts...";
     const res = await runMva(args);
     if (res.code !== 0) {
@@ -149,11 +163,14 @@ function serializeJob(job: JobRecord) {
     story: job.story,
     aspect: job.aspect,
     preset: job.preset,
+    tone: job.tone,
+    heroClip: job.heroClip,
+    keepClipAudio: job.keepClipAudio,
+    microLoops: job.microLoops,
     hasCustomRef: job.hasCustomRef,
     seed: job.seed,
     rerollCount: job.rerollCount,
     unlocked: job.unlocked,
-    paymentProvider: job.paymentProvider,
     paymentAmount: job.paymentAmount,
     manifest: job.manifest,
     directionMd: job.directionMd,
@@ -220,9 +237,12 @@ async function preloadWorkspaceJobs() {
         story: "오빤 감스트 스타일 — 방송 준비부터 관제탑 폭발까지",
         aspect: "16:9",
         preset: "kpop_hype_drop",
+        tone: "ironic_meme",
+        heroClip: "gwanjetap",
+        keepClipAudio: true,
+        microLoops: true,
         hasCustomRef: Boolean(refFile),
         seed: 42,
-        rerollCount: 0,
         unlocked: true,
         paymentProvider: "local_skill",
         paymentAmount: "Local",
@@ -277,6 +297,10 @@ const server = Bun.serve({
           story: String(body.story || "Quiet golden hour departure exploding into midnight neon rhythm"),
           aspect: String(body.aspect || "16:9"),
           preset: String(body.preset || "kpop_hype_drop"),
+          tone: String(body.tone || "cinematic"),
+          heroClip: body.heroClip ? String(body.heroClip) : undefined,
+          keepClipAudio: body.keepClipAudio !== false,
+          microLoops: body.microLoops !== false,
           hasCustomRef: useRef,
           seed: Number(body.seed || 42),
           rerollCount: 0,
@@ -341,13 +365,16 @@ const server = Bun.serve({
           story: String(form.get("story") || ""),
           aspect: String(form.get("aspect") || "16:9"),
           preset: String(form.get("preset") || "kpop_hype_drop"),
+          tone: String(form.get("tone") || "cinematic"),
+          heroClip: form.get("heroClip") ? String(form.get("heroClip")) : undefined,
+          keepClipAudio: form.get("keepClipAudio") !== "false",
+          microLoops: form.get("microLoops") !== "false",
           hasCustomRef: Boolean(refPath),
           seed: 42,
           rerollCount: 0,
           unlocked: false,
           paths: { jobDir, clipsDir, musicPath, refPath, outDir },
         };
-        jobs.set(id, job);
         void executeJob(job, true);
         return Response.json(serializeJob(job), { status: 202 });
       } catch (err) {

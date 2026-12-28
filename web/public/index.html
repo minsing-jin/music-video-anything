@@ -60,6 +60,15 @@
           <input type="file" id="input-ref" accept="video/*" hidden>
         </div>
 
+        <div class="field tone-field">
+          <span class="tone-label" id="tone-label">분위기</span>
+          <div class="seg" id="tone" role="radiogroup" aria-labelledby="tone-label">
+            <button type="button" role="radio" aria-checked="true" data-v="cinematic" class="on">멋있게</button>
+            <button type="button" role="radio" aria-checked="false" data-v="ironic_meme">웃기게 · 밈</button>
+            <button type="button" role="radio" aria-checked="false" data-v="dance_hype">댄스 루프</button>
+          </div>
+        </div>
+
         <details class="more">
           <summary>세부 설정</summary>
           <div class="more-body">
@@ -78,6 +87,14 @@
             <label class="row">
               <span class="row-label">한 줄 분위기</span>
               <input type="text" id="story" placeholder="예: 노을 지는 퇴근길, 밤이 되며 터지는 리듬" maxlength="200" autocomplete="off">
+            </label>
+            <label class="row check">
+              <input type="checkbox" id="keep-audio" checked>
+              <span>드롭 직전 원본 목소리 살리기</span>
+            </label>
+            <label class="row check">
+              <input type="checkbox" id="micro-loops" checked>
+              <span>후렴 2비트 바운스 루프</span>
             </label>
           </div>
         </details>

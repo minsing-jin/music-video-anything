@@ -361,6 +361,38 @@ main:has(.result:not([hidden])) { max-width: 880px; }
 }
 .seg button.on { background: var(--line-strong); color: var(--text); }
 
+/* Tone row */
+.tone-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: -12px;
+}
+.tone-label { flex: none; width: 48px; font-size: 14px; color: var(--muted); }
+
+/* Quiet checkbox rows */
+.row.check { cursor: pointer; font-size: 14px; color: var(--muted); }
+.row.check:hover,
+.row.check:has(input:checked) { color: var(--text); }
+.row.check input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #f4f4f5; cursor: pointer; }
+
+/* Chorus hero star */
+.files .star {
+  flex: none;
+  background: none;
+  border: 0;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--dim);
+  opacity: 0.7;
+  transition: color 0.15s, opacity 0.15s;
+}
+.files li:hover .star,
+.files .star:focus-visible { opacity: 1; }
+.files .star:hover { color: var(--text); }
+.files .star[aria-pressed="true"] { color: var(--text); opacity: 1; font-weight: 600; }
+
 /* Primary button */
 .cta,
 .btn.primary {

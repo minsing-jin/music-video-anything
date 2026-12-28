@@ -1,27 +1,16 @@
-"""Generalized Musical-Phrase & Role-Matched MV Director (v3).
-
-Built directly from the universal principles shared by great music-video edits:
-1. PHRASE-LOCKED CUTS (2–5s holds, never chaotic 0.44s chopping):
-   Cuts align to vocal lyric phrase boundaries / 4-beat musical bars so the viewer
-   actually sees the performer sing, emote, and groove with the song.
-2. VOCAL ↔ PERFORMER & INSTRUMENTAL/DROP ↔ DANCE ROLE MATCHING:
-   - Vocal lyric phrase -> prefers `performer_vocal` windows (high speech_activity / mouth_activity).
-   - Chorus/Drop / Instrumental groove -> prefers `dance_rhythm` windows (high motion + periodicity_score)
-     and optionally nudges playback speed cleanly (0.88x..1.14x) to lock dance cadence to song BPM!
-   - Between vocal phrases -> inserts `reaction_cutaway` (shot-reverse-shot narrative storytelling).
-3. REFERENCE SCENE-ROLE TRANSFER (when a real reference video is supplied):
-   Maps the reference video's normalized shot-role timeline (`performer_vocal`, `dance_rhythm`,
-   `reaction_cutaway`, `establishing_wide`) directly onto the target song so the edit mirrors
-   the reference's narrative composition — while falling back to pure lyric/mood composition
-   when only music + preset is supplied.
-4. STATIC CAMERA BY DEFAULT (`motion="none"`):
-   Respects original footage framing 100%. No fake jittery sliding/zooming! Only applies a clean,
-   deliberate single-cut spotlight punch on rare climax accents in hype mode.
+"""Viral Re-Edit Music Video Director (v4 — All 6 Priorities Implemented):
+1. Kuleshov Lyric-to-Visual Semantic & Ironic Punchline Matcher (supports `cinematic` / `ironic_meme` / `dance_hype` tones)
+2. 12fps Internal Motion-Beat Phase-Locking (locks internal physical hit inside clip to target beat - 33ms)
+3. Chorus Hero Motif Reservation Bank (deliberately returns to the signature hero clip on every chorus/drop — zero reuse penalty!)
+4. 2-Beat Ping-Pong / Micro-Loop Activation on iconic periodic dance motifs (`Zero Two / Toca Toca` hypnotic groove)
+5. Diegetic Audio Punch-In Selection (keeps 1-1.5s iconic original clip voice/laugh right before the drop + auto-ducks song)
+6. 2D Flow-Vector Match-Cut Continuity + Broadcast Caption Clutter Penalty + ITU-R BT.1359 Pre-Beat Cutting
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 from dataclasses import dataclass
 
@@ -36,7 +25,7 @@ from .models import (
     ClipWindow,
     ColorLook,
     IndexedClip,
-    LyricLine,
+    LoopMode,
     MotionPreset,
     ReferenceEditAST,
     SectionLabel,
@@ -45,6 +34,7 @@ from .models import (
     TimelineIR,
     TimelineSegment,
     TitleCard,
+    ToneMode,
     TransitionType,
 )
 from .validator import validate_and_repair_timeline
@@ -57,10 +47,11 @@ class VariantProfile:
     tagline: str
     style_key: str
     sync_mode: SyncMode
-    phrase_bars: int  # default musical bars per shot (4 beats = 1 bar)
+    phrase_bars: int
     drop_bars: int
     look_override: ColorLook | None
     allow_climax_punch: bool
+    enable_ping_pong: bool
     transition_rate: float
     seed_salt: int
 
@@ -69,43 +60,100 @@ DEFAULT_PROFILES: list[VariantProfile] = [
     VariantProfile(
         variant_id="cut_01_reference",
         title="컷 1 · 스토리 & 레퍼런스",
-        tagline="가사 구절과 레퍼런스 장면 구성을 그대로 따라가는 정석 뮤직비디오 컷 (카메라 고정 · 보컬/리액션 교차)",
+        tagline="가사 펀치라인·위상 락·후렴 히어로 모티프로 정석 뮤직비디오처럼 엮은 메인 컷",
         style_key="story_phrase_reference",
         sync_mode="phrase_sync",
-        phrase_bars=1,  # 4 beats (~1.8–2.4s) per shot, holding full lyric phrases
+        phrase_bars=1,
         drop_bars=1,
         look_override=None,
         allow_climax_punch=False,
+        enable_ping_pong=False,
         transition_rate=0.06,
         seed_salt=11,
     ),
     VariantProfile(
         variant_id="cut_02_cinema",
-        title="컷 2 · 롱테이크 그루브",
-        tagline="한 컷을 2~5초씩 길게 가져가며 춤·표정의 리듬과 서사를 온전히 살리는 안정적인 편집",
+        title="컷 2 · 롱테이크 시네마",
+        tagline="2.39:1 시네마 프레임 · 2~5초 여유로운 호흡으로 표정과 서사를 살리는 컷",
         style_key="longtake_groove",
         sync_mode="hybrid_sync",
-        phrase_bars=2,  # 8 beats (~3.6–4.5s) expressive holds
+        phrase_bars=2,
         drop_bars=1,
         look_override="warm_film",
         allow_climax_punch=False,
+        enable_ping_pong=False,
         transition_rate=0.10,
         seed_salt=37,
     ),
     VariantProfile(
         variant_id="cut_03_hype",
-        title="컷 3 · 리듬 & 댄스 강조",
-        tagline="보컬엔 말하는 클로즈업, 드롭엔 댄스 리듬 컷을 템포에 맞춰 깔끔하게 교차하는 다이내믹 컷",
+        title="컷 3 · 댄스 루프 & 바운스",
+        tagline="후렴 히어로 모티프 + 2비트 핑퐁 바운스 + 원음 펀치인으로 중독성을 끌어올린 바이럴 컷",
         style_key="rhythm_dance_cut",
         sync_mode="hybrid_sync",
         phrase_bars=1,
         drop_bars=1,
         look_override="vivid_pop",
         allow_climax_punch=True,
+        enable_ping_pong=True,
         transition_rate=0.08,
         seed_salt=73,
     ),
 ]
+
+# Generalized multilingual lyric-to-visual semantic cue dictionary (works across Korean & English songs!)
+LYRIC_SEMANTIC_CUES: list[tuple[tuple[str, ...], list[str], list[str]]] = [
+    # (keywords_in_lyric, literal_visual_tags, ironic_meme_visual_tags)
+    (("커피", "여유", "낮에", "따사", "조용", "품격", "calm", "chill", "slow", "coffee", "quiet", "peace"),
+     ["calm", "chill", "relaxed", "day", "clean_frame"],
+     ["calm", "deadpan", "explosive", "crazy"]),
+    (("밤", "뜨거", "심장", "불", "미친", "폭발", "가볼까", "hot", "fire", "night", "crazy", "burn", "wild", "party"),
+     ["explosive", "crazy", "dance", "hot", "party", "night"],
+     ["explosive", "crazy", "dance", "shout_hook"]),
+    (("강남", "스타일", "오빤", "춤", "dance", "funk", "groove", "toca", "move", "jump", "shake", "drop"),
+     ["dance", "loopable_dance", "explosive", "grooving"],
+     ["dance", "loopable_dance", "explosive"]),
+    (("너", "바로", "봐", "눈", "말", "사랑", "you", "look", "eye", "baby", "hey", "say", "tell", "sing"),
+     ["talking", "singing", "closeup", "performer_vocal"],
+     ["closeup", "talking", "shout_hook", "deadpan"]),
+    (("울", "슬프", "눈물", "떠나", "cry", "sad", "tears", "alone", "gone", "goodbye"),
+     ["calm", "moody", "dark", "reaction_cutaway"],
+     ["deadpan", "calm", "closeup"]),
+]
+
+
+def _lyric_semantic_bonus(lyric_text: str, win_tags: list[str], tone: ToneMode) -> float:
+    """Compute Kuleshov semantic/ironic match bonus between active lyric phrase and clip window tags."""
+    if not lyric_text or not win_tags:
+        return 0.0
+    low = lyric_text.lower()
+    tag_set = set(win_tags)
+    bonus = 0.0
+    for keywords, literal_tags, ironic_tags in LYRIC_SEMANTIC_CUES:
+        if any(kw in low for kw in keywords):
+            targets = ironic_tags if tone == "ironic_meme" else literal_tags
+            hits = sum(1 for t in targets if t in tag_set)
+            if hits > 0:
+                bonus += min(3.2, hits * 1.15)
+    return bonus
+
+
+def _flow_match_bonus(prev_exit: list[float] | None, cand_entry: list[float]) -> float:
+    """Reward continuous motion direction across cuts (pose/flow match cut like What's the Mashup / Into The Labyrinth)."""
+    if not prev_exit or len(prev_exit) < 2 or len(cand_entry) < 2:
+        return 0.0
+    ax, ay = prev_exit[0], prev_exit[1]
+    bx, by = cand_entry[0], cand_entry[1]
+    na = math.hypot(ax, ay)
+    nb = math.hypot(bx, by)
+    if na < 0.15 or nb < 0.15:
+        return 0.0
+    cos_sim = (ax * bx + ay * by) / (na * nb)
+    if cos_sim >= 0.55:
+        return round(cos_sim * 1.4, 3)
+    if cos_sim <= -0.65:
+        return -0.6
+    return 0.0
 
 
 def _sample_curve(times: list[float], vals: list[float], s: float, e: float, default: float = 0.4) -> float:
@@ -114,10 +162,7 @@ def _sample_curve(times: list[float], vals: list[float], s: float, e: float, def
     t_arr = np.asarray(times, dtype=np.float32)
     v_arr = np.asarray(vals, dtype=np.float32)
     m = (t_arr >= s) & (t_arr <= e)
-    if np.any(m):
-        return float(np.mean(v_arr[m]))
-    mid = 0.5 * (s + e)
-    return float(np.interp(mid, t_arr, v_arr))
+    return float(np.mean(v_arr[m])) if np.any(m) else float(np.interp(0.5 * (s + e), t_arr, v_arr))
 
 
 def _section_at(sections: list[AudioSection], t: float) -> AudioSection:
@@ -133,9 +178,7 @@ def _snap_to_nearest_beat(
     max_shift: float = 0.24,
     pre_beat_sec: float = 0.050,
 ) -> tuple[float, bool]:
-    """ITU-R BT.1359 Pro Pre-Beat Anticipatory Cutting:
-    Place picture cut ~1.5 frames (-50ms) BEFORE the audio transient so human perception locks impact ON the beat.
-    """
+    """ITU-R BT.1359 Pre-Beat Anticipatory Cutting (-50ms / -1.5f @ 30fps)."""
     if not beats:
         return round(t, 4), False
     nearest = min(beats, key=lambda b: abs(b - t))
@@ -144,8 +187,8 @@ def _snap_to_nearest_beat(
         return round(anticipated, 4), True
     return round(t, 4), False
 
+
 def _reference_role_at(ref_ast: ReferenceEditAST, norm_pos: float) -> ShotRole | None:
-    """Look up the reference video's structural shot role at normalized song position [0..1]."""
     if ref_ast.is_preset or not ref_ast.shots or ref_ast.duration <= 0.5:
         return None
     target_t = norm_pos * ref_ast.duration
@@ -160,15 +203,10 @@ def _build_phrase_slots(
     max_dur: float,
     profile: VariantProfile,
 ) -> list[tuple[float, float, bool, str, bool]]:
-    """Build clean musical phrase slots: (start, end, beat_aligned, lyric_text, has_vocal).
-    Never chops a sung lyric phrase into frantic 0.4s confetti!
-    Minimum hold >= 1.35s (or 2 full beats); typical hold 1.8s–4.8s like real MVs.
-    """
     bi = audio_map.beat_interval
     min_hold = max(1.35, bi * 3.0) if profile.style_key != "rhythm_dance_cut" else max(0.95, bi * 2.0)
     max_hold = max(4.8, bi * 10.0) if profile.phrase_bars >= 2 else max(3.8, bi * 8.0)
 
-    # Candidate structural cut boundaries: section starts + lyric phrase starts/ends + bar downbeats
     raw_bounds: list[float] = [0.0, max_dur]
     for sec in audio_map.sections:
         if 0.4 < sec.start < max_dur - 0.4:
@@ -185,39 +223,31 @@ def _build_phrase_slots(
 
     raw_bounds = sorted(set(round(b, 4) for b in raw_bounds if 0.0 <= b <= max_dur))
 
-    # Merge boundaries that are too close (< min_hold) so shots can breathe!
     clean_bounds: list[float] = [0.0]
     for b in raw_bounds[1:-1]:
         if b - clean_bounds[-1] >= min_hold and max_dur - b >= min_hold * 0.8:
             clean_bounds.append(b)
     clean_bounds.append(max_dur)
 
-    # Subdivide any overly long spans (> max_hold) cleanly on musical bar downbeats (4 beats)
     bar_beats = audio_map.downbeats or audio_map.beats[::4] or audio_map.beats
     final_bounds: list[float] = [0.0]
     for b in clean_bounds[1:]:
         cur = final_bounds[-1]
         while b - cur > max_hold + 0.35:
             sec_cur = _section_at(audio_map.sections, cur + 0.5)
-            # Drops/chorus can cut every 1 bar (4 beats ~1.8s), calm/longtake every 2 bars (~3.6s)
             desired_bars = profile.drop_bars if sec_cur.label in ("drop", "chorus") else profile.phrase_bars
             target_step = max(min_hold, min(max_hold, desired_bars * 4.0 * bi))
             ideal = cur + target_step
-            # Find nearest downbeat/beat to ideal
             pool = [bt for bt in bar_beats if cur + min_hold <= bt <= b - min_hold * 0.85]
             if not pool:
                 pool = [bt for bt in audio_map.beats if cur + min_hold <= bt <= b - min_hold * 0.85]
-            if pool:
-                nxt = min(pool, key=lambda bt: abs(bt - ideal))
-            else:
-                nxt = round(ideal, 4)
+            nxt = min(pool, key=lambda bt: abs(bt - ideal)) if pool else round(ideal, 4)
             if nxt <= cur + 0.5 or b - nxt < 0.8:
                 break
             final_bounds.append(round(nxt, 4))
             cur = nxt
         final_bounds.append(round(b, 4))
 
-    # Build slots with matched lyric text and vocal activity
     slots: list[tuple[float, float, bool, str, bool]] = []
     for i in range(len(final_bounds) - 1):
         s, e = final_bounds[i], final_bounds[i + 1]
@@ -233,95 +263,113 @@ def _build_phrase_slots(
     return slots
 
 
+def _select_chorus_hero_bank(
+    usable: list[IndexedClip],
+    preferred_hero_clip: str | None = None,
+) -> tuple[str | None, list[tuple[str, int]]]:
+    """Reserve the signature Chorus Hero Motif windows (like Zero Two in Toca Toca or Gwanjetap in Gamst MV).
+    Priority: user-picked `--hero-clip` (matched by clip_id or filename substring) -> else cleanest highest-motion dance clip!
+    """
+    candidates: list[tuple[float, str, int]] = []
+    for clip in usable:
+        is_user_pick = bool(
+            preferred_hero_clip
+            and (
+                preferred_hero_clip.lower() == clip.clip_id.lower()
+                or preferred_hero_clip.lower() in clip.file_name.lower()
+            )
+        )
+        for wi, w in enumerate(clip.windows):
+            sc = w.motion_score * 3.5 + w.periodicity_score * 2.8 - w.clutter_score * 4.0
+            if w.shot_role == "dance_rhythm":
+                sc += 2.0
+            if is_user_pick:
+                sc += 12.0
+            candidates.append((sc, clip.clip_id, wi))
+
+    if not candidates:
+        return None, []
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    primary_clip_id = candidates[0][1]
+    # Keep top 2 windows from the primary hero clip (plus 1 backup window from another clean dance clip)
+    bank: list[tuple[str, int]] = []
+    for _, cid, wi in candidates:
+        if cid == primary_clip_id and len([b for b in bank if b[0] == primary_clip_id]) < 2:
+            bank.append((cid, wi))
+        elif cid != primary_clip_id and len(bank) < 3 and len([b for b in bank if b[0] != primary_clip_id]) < 1:
+            bank.append((cid, wi))
+        if len(bank) >= 3:
+            break
+    return primary_clip_id, bank
+
+
 def _decide_target_role(
     section: AudioSection,
     has_vocal: bool,
     slot_idx: int,
     ref_role: ShotRole | None,
+    tone: ToneMode,
 ) -> ShotRole:
-    """Generalized musical storytelling role selector (works for ANY video & ANY song)."""
-    # 1. Opening establishing breath
     if slot_idx == 0 and section.label == "intro" and not has_vocal:
         return "establishing_wide"
-    # 2. Climax / Chorus / Drop -> rhythmic dance / performance energy takes center stage!
     if section.label in ("drop", "chorus"):
+        if tone == "dance_hype":
+            return "dance_rhythm"
         if has_vocal and slot_idx % 3 == 2:
             return "performer_vocal"
         return "dance_rhythm"
-    # 3. Reference video role transfer (when reference video exists, honor its scene composition!)
     if ref_role is not None:
         if has_vocal and ref_role == "establishing_wide":
             return "performer_vocal"
         return ref_role
-    # 4. Vocal phrase -> performer singing/speaking, with periodic reaction cutaway (shot-reverse-shot like Mycol!)
     if has_vocal:
         return "reaction_cutaway" if (slot_idx % 4 == 3) else "performer_vocal"
-    # 5. Non-vocal instrumental / build -> dance groove or expressive reaction
     if section.label == "build":
         return "dance_rhythm"
     return "reaction_cutaway" if slot_idx % 2 == 0 else "establishing_wide"
 
 
 def _compute_tempo_matched_speed(win: ClipWindow, song_bpm: float, target_role: ShotRole) -> float:
-    """Subtle tempo speed matching (0.88x..1.14x) ONLY on rhythmic dance windows so dance groove locks to song BPM."""
-    if target_role != "dance_rhythm" or win.periodicity_score < 0.30 or win.estimated_motion_bpm <= 40.0:
+    if target_role != "dance_rhythm" or win.periodicity_score < 0.28 or win.estimated_motion_bpm <= 40.0:
         return 1.0
-    # Compare clip visual cadence against song BPM (or half-time)
     candidates = [song_bpm, song_bpm / 2.0, song_bpm * 2.0]
     best_ratio = min((c / win.estimated_motion_bpm for c in candidates), key=lambda r: abs(r - 1.0))
-    if 0.88 <= best_ratio <= 1.14:
-        return round(best_ratio, 3)
-    return 1.0
+    return round(best_ratio, 3) if 0.88 <= best_ratio <= 1.14 else 1.0
 
 
-def _score_window(
+def _phase_lock_source_range(
     clip: IndexedClip,
     win: ClipWindow,
-    target_role: ShotRole,
-    section: AudioSection,
-    has_vocal: bool,
     slot_dur: float,
-    used_windows: set[tuple[str, int]],
-    wi: int,
-) -> float:
-    sc = 0.0
-    # 1. ShotRole exact match (the #1 driver of visual-musical relevance!)
-    if win.shot_role == target_role:
-        sc += 4.5
-    elif target_role == "performer_vocal" and win.speech_activity >= 0.25:
-        sc += 2.5
-    elif target_role == "dance_rhythm" and win.motion_score >= 0.30:
-        sc += 2.5
+    speed: float,
+    target_role: ShotRole,
+    slot_start_t: float,
+    beats: list[float],
+) -> tuple[float, float, float, bool]:
+    """Internal Motion-Beat Phase Lock:
+    Aligns an internal physical motion hit (`win.motion_beats[0]`) inside the clip directly onto
+    the first musical beat inside the slot (minus 33ms perceptual anticipation lead)!
+    """
+    safe_max = max(0.35, clip.duration - 0.05)
+    needed_src = min(safe_max, slot_dur * speed)
 
-    # 2. Vocal phrase -> strongly reward clips where subject is actually talking/moving mouth!
-    if has_vocal and target_role == "performer_vocal":
-        sc += win.speech_activity * 4.2 + win.mouth_activity * 2.8
-        if win.speech_activity < 0.12 and win.mouth_activity < 0.12:
-            sc -= 3.0
+    # Find the target musical beat near slot start (within first 0.55s of slot)
+    slot_beats = [b for b in beats if slot_start_t - 0.06 <= b <= slot_start_t + min(0.65, slot_dur * 0.45)]
+    desired_hit_in_slot = max(0.05, (slot_beats[0] - slot_start_t) - 0.033) if slot_beats else 0.12
 
-    # 3. Drop / Dance -> strongly reward rhythmic dancing (`dance_rhythm` + `periodicity_score`), ban dead static shots
-    if target_role == "dance_rhythm" or section.label in ("drop", "chorus"):
-        sc += win.motion_score * 3.8 + win.periodicity_score * 2.5
-        if win.is_static_talk or win.motion_score < 0.18:
-            sc -= 6.5
+    if target_role == "dance_rhythm" and win.motion_beats:
+        mb = win.motion_beats[0]
+        src_in = mb - desired_hit_in_slot * speed
+        src_in = max(0.0, min(src_in, safe_max - needed_src))
+        src_out = min(safe_max, src_in + needed_src)
+        hit_off = max(0.0, min(slot_dur, (mb - src_in) / speed))
+        phase_locked = abs(hit_off - desired_hit_in_slot) <= 0.12
+        return round(src_in, 4), round(src_out, 4), round(hit_off, 3), phase_locked
 
-    # 4. Calm intro / bridge / outro -> reward composure & facial clarity
-    if section.label in ("intro", "bridge", "outro") and not has_vocal:
-        if win.motion_score <= 0.30:
-            sc += 1.6
-        else:
-            sc -= 1.5
-
-    # 5. Clean length coverage & freshness (never loop tiny clips or repeat same exact moment)
-    if win.start + slot_dur <= clip.duration - 0.06:
-        sc += 1.2
-    else:
-        sc -= 2.5
-    if (clip.clip_id, wi) in used_windows:
-        sc -= 2.6
-
-    sc += win.sharpness * 0.6
-    return sc
+    src_in = max(0.0, min(win.start, safe_max - needed_src))
+    src_out = min(safe_max, src_in + needed_src)
+    hit_off = max(0.0, min(slot_dur, (win.peak_time - src_in) / speed))
+    return round(src_in, 4), round(src_out, 4), round(hit_off, 3), False
 
 
 def direct_single_variant(
@@ -335,6 +383,10 @@ def direct_single_variant(
     target_duration: float | None = None,
     seed: int = 42,
     long_edge: int = 1280,
+    tone: ToneMode = "cinematic",
+    hero_clip: str | None = None,
+    keep_clip_audio: bool = True,
+    enable_micro_loops: bool = True,
     strict_action_boost: float = 1.0,
     drop_pace_boost: float = 1.0,
 ) -> TimelineIR:
@@ -346,11 +398,22 @@ def direct_single_variant(
     width, height = resolution_for_aspect(final_aspect, target_long=long_edge)
     final_look: ColorLook = profile.look_override or ref_ast.preferred_look
 
-    h_seed = int(hashlib.sha256(f"{seed}:{profile.seed_salt}:{story_prompt}".encode()).hexdigest()[:8], 16)
+    h_seed = int(hashlib.sha256(f"{seed}:{profile.seed_salt}:{story_prompt}:{tone}:{hero_clip}".encode()).hexdigest()[:8], 16)
     rng = random.Random(h_seed)
 
     max_dur = min(audio_map.duration, target_duration) if target_duration else audio_map.duration
     slots = _build_phrase_slots(audio_map, max_dur=max_dur, profile=profile)
+    hero_clip_id, hero_bank = _select_chorus_hero_bank(usable, preferred_hero_clip=hero_clip)
+    hero_bank_set = set(hero_bank)
+
+    # Identify the single best pre-drop slot index for an iconic Diegetic Audio Punch-In (like Bully Maguire / JoJo MAD!)
+    pre_drop_slot_idx: int | None = None
+    if keep_clip_audio and audio_map.drops:
+        main_drop = max(audio_map.drops) if max(audio_map.drops) < max_dur - 2.0 else audio_map.drops[0]
+        for s_i, (t_in, t_out, _, _, _) in enumerate(slots):
+            if t_in < main_drop <= t_out + 0.6 and (t_out - t_in) >= 0.9:
+                pre_drop_slot_idx = max(0, s_i - 1) if t_out > main_drop + 0.4 else s_i
+                break
 
     segments: list[TimelineSegment] = []
     usage_counts: dict[str, int] = {}
@@ -358,6 +421,7 @@ def direct_single_variant(
     recent_clips: list[str] = []
     last_luma: float | None = None
     last_shot_size: str | None = None
+    last_exit_flow: list[float] | None = None
     prev_section: SectionLabel | None = None
     prev_trans: TransitionType = "hard"
 
@@ -365,51 +429,106 @@ def direct_single_variant(
         slot_dur = round(t_out - t_in, 4)
         sec = _section_at(audio_map.sections, 0.5 * (t_in + t_out))
         ref_role = _reference_role_at(ref_ast, norm_pos=t_in / max(max_dur, 0.5))
-        target_role = _decide_target_role(sec, has_vocal=has_vocal, slot_idx=idx, ref_role=ref_role)
+        target_role = _decide_target_role(sec, has_vocal=has_vocal, slot_idx=idx, ref_role=ref_role, tone=tone)
+        is_drop_slot = sec.label in ("drop", "chorus")
+        is_audio_hook_slot = (pre_drop_slot_idx is not None) and (idx == pre_drop_slot_idx)
 
         best_choice: tuple[float, IndexedClip, int, ClipWindow] | None = None
         for clip in usable:
             if not clip.windows:
                 continue
             for wi, win in enumerate(clip.windows):
-                sc = _score_window(clip, win, target_role, sec, has_vocal, slot_dur, used_windows, wi)
-                if strict_action_boost > 1.0 and target_role == "dance_rhythm":
-                    sc += win.motion_score * 2.0 * (strict_action_boost - 1.0)
-                if recent_clips and clip.clip_id == recent_clips[-1] and len(usable) > 1:
-                    sc -= 9.0
-                elif len(recent_clips) >= 2 and clip.clip_id == recent_clips[-2] and len(usable) >= 4:
-                    sc -= 1.8
-                # Pro Shot-Size Contrast Rule (Walter Murch / 30-degree rule): alternate Wide <-> Medium <-> Closeup
+                sc = 0.0
+                # 1. Role matching
+                if win.shot_role == target_role:
+                    sc += 4.2
+                elif target_role == "performer_vocal" and win.speech_activity >= 0.25:
+                    sc += 2.4
+                elif target_role == "dance_rhythm" and win.motion_score >= 0.30:
+                    sc += 2.4
+
+                # 2. Kuleshov Semantic & Ironic Lyric Punchline Matching!
+                sc += _lyric_semantic_bonus(lyric_txt, win.semantic_tags, tone=tone)
+
+                # 3. Chorus Hero Motif Reservation (INTENTIONAL repetition on Chorus/Drop, saved during Verse!)
+                in_hero = (clip.clip_id, wi) in hero_bank_set
+                if is_drop_slot:
+                    if in_hero:
+                        sc += 4.6  # Deliberate signature chorus visual callback (Toca Toca / Mycol rule!)
+                    elif clip.clip_id == hero_clip_id:
+                        sc += 2.2
+                else:
+                    if in_hero and len(usable) >= 3:
+                        sc -= 2.4  # Save the iconic hero motif so its return on the Drop hits HARD!
+
+                # 4. Vocal vs Dance energy rules
+                if has_vocal and target_role == "performer_vocal":
+                    sc += win.speech_activity * 4.0 + win.mouth_activity * 2.5
+                if target_role == "dance_rhythm" or is_drop_slot:
+                    sc += (win.motion_score * 3.8 + win.periodicity_score * 2.4) * strict_action_boost
+                    if win.is_static_talk or win.motion_score < 0.16:
+                        sc -= 6.5
+
+                # 5. Pre-drop Diegetic Audio Hook slot -> strongly prefer clips with an actual spoken/shouted hook!
+                if is_audio_hook_slot and clip.has_audio:
+                    sc += win.audio_hook_score * 6.0 + win.speech_activity * 2.0
+
+                # 6. Broadcast Caption Clutter Penalty (avoid ugly variety-show text boxes when cleaner shots exist!)
+                sc -= win.clutter_score * 3.6
+
+                # 7. Pose / Optical-Flow Match-Cut Continuity + Shot-Size Contrast (Walter Murch Rule of Six)
+                sc += _flow_match_bonus(last_exit_flow, win.entry_flow_xy)
                 if last_shot_size is not None:
-                    if clip.shot_size != last_shot_size:
-                        sc += 0.9
-                    else:
-                        sc -= 0.4
-                sc -= usage_counts.get(clip.clip_id, 0) * 0.65
+                    sc += 0.9 if clip.shot_size != last_shot_size else -0.4
+
+                # 8. Diversity guard (relaxed for Chorus Hero Motif so it can anchor the hook)
+                if recent_clips and clip.clip_id == recent_clips[-1] and len(usable) > 1:
+                    sc -= 9.5
+                elif len(recent_clips) >= 2 and clip.clip_id == recent_clips[-2] and len(usable) >= 4:
+                    sc -= 1.6
+                if not (is_drop_slot and in_hero):
+                    sc -= usage_counts.get(clip.clip_id, 0) * 0.6
+                    if (clip.clip_id, wi) in used_windows:
+                        sc -= 2.4
+
+                if win.start + slot_dur <= clip.duration - 0.06:
+                    sc += 1.0
                 if last_luma is not None and abs(win.brightness - last_luma) > 0.30:
                     sc -= 1.4
-                sc += rng.uniform(0.0, 0.30)
+                sc += rng.uniform(0.0, 0.25)
+
                 if best_choice is None or sc > best_choice[0]:
                     best_choice = (sc, clip, wi, win)
 
         assert best_choice is not None
         _, clip, wi, win = best_choice
+        is_hero_motif = is_drop_slot and (clip.clip_id == hero_clip_id or (clip.clip_id, wi) in hero_bank_set)
 
         speed = _compute_tempo_matched_speed(win, audio_map.bpm, target_role)
-        safe_max = max(0.35, clip.duration - 0.05)
-        needed_src = min(safe_max, slot_dur * speed)
-
-        # Align high-energy dance peak to beat entry, or keep natural continuous phrasing for vocal shots
-        if target_role == "dance_rhythm" and win.peak_time > 0.0:
-            src_in = max(0.0, min(win.peak_time - min(0.15, needed_src * 0.2), safe_max - needed_src))
-        else:
-            src_in = max(0.0, min(win.start, safe_max - needed_src))
-        src_out = round(min(safe_max, src_in + needed_src), 4)
-        src_in = round(src_in, 4)
+        src_in, src_out, peak_off, phase_locked = _phase_lock_source_range(
+            clip, win, slot_dur, speed, target_role, slot_start_t=t_in, beats=audio_map.beats
+        )
         actual_out_dur = round((src_out - src_in) / speed, 4)
-        peak_off = round(max(0.0, min(actual_out_dur, (win.peak_time - src_in) / speed)), 3)
 
-        # Clean editorial transitions (hard cuts ~90%, just like Mycol / Toca Toca best cases!)
+        # Activate 2-beat Ping-Pong Micro-Loop on iconic Drop/Chorus Hero Dance cuts in dance_hype / hype variant!
+        loop_mode: LoopMode = "none"
+        loop_cycle = 0.0
+        if (
+            enable_micro_loops
+            and (profile.enable_ping_pong or tone == "dance_hype")
+            and is_drop_slot
+            and target_role == "dance_rhythm"
+            and actual_out_dur >= audio_map.beat_interval * 3.5
+            and (win.periodicity_score >= 0.22 or is_hero_motif)
+        ):
+            # 1-beat forward + 1-beat reverse = 2-beat hypnotic bounce cycle (Zero Two / Toca Toca style!)
+            loop_mode = "ping_pong"
+            loop_cycle = round(audio_map.beat_interval, 4)
+            phase_locked = True
+
+        # Enable Diegetic Audio Punch-In on the chosen pre-drop hook slot (if source clip actually has audio!)
+        punch_audio = bool(is_audio_hook_slot and clip.has_audio and (win.audio_hook_score >= 0.15 or win.speech_activity >= 0.22))
+
         trans: TransitionType = "hard"
         tdur = 0.0
         if idx > 0 and actual_out_dur >= 1.2 and prev_trans == "hard":
@@ -417,24 +536,35 @@ def direct_single_variant(
                 if sec.label in ("drop", "chorus") and profile.allow_climax_punch:
                     trans, tdur = "flash", 0.10
                 elif sec.label == "outro":
-                    trans, tdur = "dissolve", 0.30
+                    trans, tdur = "dissolve", 0.28
             elif rng.random() < profile.transition_rate and sec.label in ("bridge", "outro"):
-                trans, tdur = "dissolve", 0.25
+                trans, tdur = "dissolve", 0.24
 
-        # RESPECT ORIGINAL CAMERA: default `motion = "none"` (ZERO sliding/jitter!)
-        # Only use subtle spotlight zoom-punch on the single first entry shot of a Drop in hype mode.
-        if profile.allow_climax_punch and prev_section != sec.label and sec.label in ("drop", "chorus"):
-            motion: MotionPreset = "punch_beat"
-        else:
-            motion = "none"
+        # Respect original camera (100% STATIC default; optional single spotlight zoom on drop entry in hype cut)
+        motion: MotionPreset = (
+            "punch_beat"
+            if (profile.allow_climax_punch and prev_section != sec.label and sec.label in ("drop", "chorus"))
+            else "none"
+        )
 
         role_kr = {
-            "performer_vocal": "보컬·말하기 싱크",
-            "dance_rhythm": "댄스·리듬 그루브",
-            "reaction_cutaway": "표정·리액션 컷어웨이",
-            "establishing_wide": "도입·분위기 와이드",
+            "performer_vocal": "보컬 싱크",
+            "dance_rhythm": "댄스 그루브",
+            "reaction_cutaway": "리액션 컷",
+            "establishing_wide": "도입 와이드",
         }[target_role]
-        story_note = f"{role_kr}" + (f" · 「{lyric_txt[:26]}」" if lyric_txt else "")
+        badges = []
+        if is_hero_motif:
+            badges.append("★후렴모티프")
+        if loop_mode == "ping_pong":
+            badges.append("2비트핑퐁")
+        if punch_audio:
+            badges.append("원음펀치인")
+        if phase_locked:
+            badges.append("위상락")
+        badge_s = f"[{'·'.join(badges)}] " if badges else ""
+        story_note = f"{badge_s}{role_kr}" + (f" · 「{lyric_txt[:24]}」" if lyric_txt else "")
+
         luma_off = round(max(-0.10, min(0.10, (0.48 - win.brightness) * 0.35)), 3)
 
         segments.append(
@@ -455,9 +585,16 @@ def direct_single_variant(
                 look=final_look,
                 crop_box=clip.crop_box,
                 speed=speed,
+                loop_mode=loop_mode,
+                loop_cycle_sec=loop_cycle,
+                punch_in_audio=punch_audio,
+                punch_in_gain_db=0.0 if punch_audio else -2.0,
+                is_hero_motif=is_hero_motif,
+                phase_locked=phase_locked,
                 shot_role=target_role,
                 shot_size=clip.shot_size,
                 luma_offset=luma_off,
+                clutter_score=win.clutter_score,
                 has_vocal=has_vocal,
                 lyric_text=lyric_txt,
                 action_peak_offset=peak_off,
@@ -470,8 +607,10 @@ def direct_single_variant(
         recent_clips.append(clip.clip_id)
         last_luma = win.brightness
         last_shot_size = clip.shot_size
+        last_exit_flow = win.exit_flow_xy
         prev_section = sec.label
         prev_trans = trans
+
     titles = [
         TitleCard(
             text=project_name,
@@ -488,7 +627,9 @@ def direct_single_variant(
         variant_title=profile.title,
         variant_tagline=profile.tagline,
         director_style=profile.style_key,
+        tone=tone,
         sync_mode=profile.sync_mode,
+        hero_clip_id=hero_clip_id,
         aspect=final_aspect,
         width=width,
         height=height,
@@ -521,6 +662,10 @@ def direct_variants(
     target_duration: float | None = None,
     seed: int = 42,
     long_edge: int = 1280,
+    tone: ToneMode = "cinematic",
+    hero_clip: str | None = None,
+    keep_clip_audio: bool = True,
+    enable_micro_loops: bool = True,
     strict_action_boost: float = 1.0,
     drop_pace_boost: float = 1.0,
 ) -> list[TimelineIR]:
@@ -537,6 +682,10 @@ def direct_variants(
             target_duration=target_duration,
             seed=seed,
             long_edge=long_edge,
+            tone=tone,
+            hero_clip=hero_clip,
+            keep_clip_audio=keep_clip_audio,
+            enable_micro_loops=enable_micro_loops,
             strict_action_boost=strict_action_boost,
             drop_pace_boost=drop_pace_boost,
         )
@@ -545,19 +694,26 @@ def direct_variants(
 
 
 def render_storyboard_markdown(timelines: list[TimelineIR]) -> str:
-    lines = ["# STORYBOARD — Director Cuts (v3 Phrase & Role Synced)", ""]
+    lines = ["# STORYBOARD — Director Cuts (v4 Viral Re-Edit Craft)", ""]
     for tl in timelines:
         lines += [
             f"## {tl.variant_title} (`{tl.variant_id}`)",
-            f"- **Style**: `{tl.director_style}` | **Sync**: `{tl.sync_mode}` | **Look**: `{tl.look}` | **BPM**: `{tl.bpm:.1f}` | **Duration**: `{tl.target_duration:.2f}s`",
+            f"- **Tone**: `{tl.tone}` | **Hero Motif**: `{tl.hero_clip_id}` | **Look**: `{tl.look}` | **BPM**: `{tl.bpm:.1f}` | **Duration**: `{tl.target_duration:.2f}s`",
             "",
-            "| # | Section | Time | Role | Clip | Speed | Lyric / Story Beat |",
-            "|---:|---|---|---|---|---:|---|",
+            "| # | Section | Time | Role | Clip | Loop / Audio | Story Beat |",
+            "|---:|---|---|---|---|---|---|",
         ]
         for s in tl.segments:
+            fx = []
+            if s.loop_mode != "none":
+                fx.append(f"{s.loop_mode}({s.loop_cycle_sec:.2f}s)")
+            if s.punch_in_audio:
+                fx.append("AUDIO_PUNCH")
+            if s.phase_locked:
+                fx.append("PHASE_LOCK")
             lines.append(
                 f"| {s.index + 1} | `{s.section}` | {s.timeline_in:.2f}–{s.timeline_out:.2f}s ({s.duration:.2f}s) | "
-                f"`{s.shot_role}` | `{s.clip_id}` | {s.speed:.2f}x | {s.story_note} |"
+                f"`{s.shot_role}` | `{s.clip_id}` | `{', '.join(fx) or 'clean'}` | {s.story_note} |"
             )
         lines.append("")
     return "\n".join(lines) + "\n"

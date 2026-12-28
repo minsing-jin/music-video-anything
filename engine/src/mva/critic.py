@@ -287,23 +287,32 @@ def critique_rendered_mv(
     s_cuts = 7.0 if hard_cut_ratio >= 0.72 else 4.0
     a4_score = round(min(15.0, s_roles + s_cuts), 1)
 
+    phase_locked_n = sum(1 for s in timeline.segments if s.phase_locked)
+    hero_motif_n = sum(1 for s in timeline.segments if s.is_hero_motif)
+    loop_n = sum(1 for s in timeline.segments if s.loop_mode != "none")
+    audio_punch_n = sum(1 for s in timeline.segments if s.punch_in_audio)
+    avg_clutter = round(float(np.mean([s.clutter_score for s in timeline.segments])), 3) if timeline.segments else 0.0
+
     axes.append(
         CriticAxisScore(
-            name="4. Reference Role & Cut Craft",
+            name="4. Reference Role & Viral Craft",
             score=a4_score,
             max_score=15.0,
             passed=a4_score >= 11.0,
             metrics={
                 "distinct_shot_roles": role_variety,
                 "hard_cut_ratio_pct": round(hard_cut_ratio * 100, 1),
-                "reference_source": ref_ast.source_name,
+                "phase_locked_cuts": phase_locked_n,
+                "hero_motif_hits": hero_motif_n,
+                "ping_pong_loops": loop_n,
+                "audio_punch_ins": audio_punch_n,
             },
             issues=a4_issues,
         )
     )
 
     # ------------------------------------------------------------------
-    # AXIS 5: Story Arc, Diversity & Lyric Sync (15 pts)
+    # AXIS 5: Story Arc, Diversity, Clutter & Lyric Sync (15 pts)
     # ------------------------------------------------------------------
     a5_issues: list[str] = []
     unique_clips = len({s.clip_id for s in timeline.segments})
@@ -318,6 +327,9 @@ def critique_rendered_mv(
     s_rep = 4.0 * max(0.0, 1.0 - back_to_back * 0.5)
     s_arc = 3.0 if has_arc else 1.0
     s_lyr = 3.0 if (has_lyrics or not audio_map.lyrics) else 1.0
+    if avg_clutter > 0.45:
+        s_div = max(2.0, s_div - 1.5)
+        a5_issues.append(f"High average broadcast-caption clutter ({avg_clutter:.2f}) across selected shots.")
     a5_score = round(min(15.0, s_div + s_rep + s_arc + s_lyr), 1)
 
     axes.append(
@@ -330,6 +342,7 @@ def critique_rendered_mv(
                 "unique_clips_used": unique_clips,
                 "back_to_back_repeats": back_to_back,
                 "synced_lyric_lines": len(timeline.lyrics),
+                "avg_caption_clutter": avg_clutter,
             },
             issues=a5_issues,
         )

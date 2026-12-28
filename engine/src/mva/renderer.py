@@ -195,39 +195,83 @@ def render_timeline(
             seg_out = tmp_dir / f"seg_{seg.index:04d}.mp4"
             vf = _build_segment_vf(seg, width=width, height=height, fps=timeline.fps, letterbox_239=timeline.letterbox_239)
             exact_frames = max(6, int(round(seg.duration * timeline.fps)))
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-ss",
-                f"{seg.src_in:.4f}",
-                "-i",
-                seg.source_path,
-                "-an",
-                "-vf",
-                vf,
-                "-frames:v",
-                str(exact_frames),
-                "-r",
-                f"{timeline.fps:.3f}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                preset,
-                "-crf",
-                crf,
-                "-pix_fmt",
-                "yuv420p",
-                "-video_track_timescale",
-                "30000",
-                "-movflags",
-                "+faststart",
-                str(seg_out),
-            ]
+
+            if seg.loop_mode == "ping_pong" and seg.loop_cycle_sec >= 0.25:
+                # Viral 2-beat Ping-Pong Bounce (Zero Two / Toca Toca style):
+                # Take 1 beat forward + 1 beat reversed -> loop seamlessly to fill exact segment duration!
+                cycle_dur = min(seg.loop_cycle_sec, max(0.30, (seg.src_out - seg.src_in) * 0.85))
+                fc_loop = (
+                    f"[0:v]{vf},trim=duration={cycle_dur:.4f},setpts=PTS-STARTPTS,split=2[f][r0];"
+                    f"[r0]reverse,setpts=PTS-STARTPTS[r];"
+                    f"[f][r]concat=n=2:v=1:a=0,loop=loop=8:size=120:start=0,setpts=N/({timeline.fps:.3f}*TB)[vloop]"
+                )
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{seg.src_in:.4f}",
+                    "-t",
+                    f"{cycle_dur + 0.15:.4f}",
+                    "-i",
+                    seg.source_path,
+                    "-an",
+                    "-filter_complex",
+                    fc_loop,
+                    "-map",
+                    "[vloop]",
+                    "-frames:v",
+                    str(exact_frames),
+                    "-r",
+                    f"{timeline.fps:.3f}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    preset,
+                    "-crf",
+                    crf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-video_track_timescale",
+                    "30000",
+                    "-movflags",
+                    "+faststart",
+                    str(seg_out),
+                ]
+            else:
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{seg.src_in:.4f}",
+                    "-i",
+                    seg.source_path,
+                    "-an",
+                    "-vf",
+                    vf,
+                    "-frames:v",
+                    str(exact_frames),
+                    "-r",
+                    f"{timeline.fps:.3f}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    preset,
+                    "-crf",
+                    crf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-video_track_timescale",
+                    "30000",
+                    "-movflags",
+                    "+faststart",
+                    str(seg_out),
+                ]
             run_cmd(cmd, timeout=180)
             seg_files.append(seg_out)
-
         concat_list = tmp_dir / "concat.txt"
         concat_list.write_text("\n".join(f"file '{f.as_posix()}'" for f in seg_files) + "\n", encoding="utf-8")
 
@@ -269,23 +313,56 @@ def render_timeline(
 
         total_dur = timeline.target_duration
         fade_out_start = max(0.0, total_dur - 1.2)
-        af = f"afade=t=out:st={fade_out_start:.3f}:d=1.15"
+
+        # Build master audio mix: music track + optional Diegetic Audio Punch-Ins (with -11dB song ducking!)
+        punch_segs = [s for s in timeline.segments if s.punch_in_audio]
+        audio_master = tmp_dir / "audio_master.wav"
+        if punch_segs:
+            duck_clauses = [f"between(t,{s.timeline_in:.3f},{min(total_dur, s.timeline_in + min(1.5, s.duration)):.3f})" for s in punch_segs]
+            duck_expr = "+".join(duck_clauses)
+            amix_cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{timeline.music_offset:.4f}", "-t", f"{total_dur:.4f}", "-i", timeline.music_path,
+            ]
+            a_filters = [
+                f"[0:a]volume='if({duck_expr},0.28,1.0)':eval=frame,afade=t=out:st={fade_out_start:.3f}:d=1.15[music]"
+            ]
+            mix_labels = ["[music]"]
+            valid_idx = 1
+            for ps in punch_segs:
+                p_dur = min(1.45, ps.duration)
+                # Verify clip actually has audio before adding to amix
+                p_info = probe_media(ps.source_path)
+                if not any(st.get("codec_type") == "audio" for st in p_info.get("streams", [])):
+                    continue
+                amix_cmd += ["-ss", f"{ps.src_in:.4f}", "-t", f"{p_dur:.4f}", "-i", ps.source_path]
+                delay_ms = int(round(ps.timeline_in * 1000))
+                lbl = f"[pa{valid_idx}]"
+                a_filters.append(
+                    f"[{valid_idx}:a]highpass=f=180,volume=1.35,afade=t=in:d=0.06,afade=t=out:st={max(0.05, p_dur - 0.12):.3f}:d=0.12,"
+                    f"adelay={delay_ms}|{delay_ms}{lbl}"
+                )
+                mix_labels.append(lbl)
+                valid_idx += 1
+
+            if len(mix_labels) > 1:
+                a_filters.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[aout]")
+                amix_cmd += ["-filter_complex", ";".join(a_filters), "-map", "[aout]", "-ac", "2", "-ar", "44100", str(audio_master)]
+                run_cmd(amix_cmd, timeout=120)
+                final_audio_src = str(audio_master)
+                music_ss_args: list[str] = []
+                af_final = "anull"
+            else:
+                final_audio_src = timeline.music_path
+                music_ss_args = ["-ss", f"{timeline.music_offset:.4f}", "-t", f"{total_dur:.4f}"]
+                af_final = f"afade=t=out:st={fade_out_start:.3f}:d=1.15"
+        else:
+            final_audio_src = timeline.music_path
+            music_ss_args = ["-ss", f"{timeline.music_offset:.4f}", "-t", f"{total_dur:.4f}"]
+            af_final = f"afade=t=out:st={fade_out_start:.3f}:d=1.15"
 
         if overlay_inputs:
-            mux_cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(video_joined),
-                "-ss",
-                f"{timeline.music_offset:.4f}",
-                "-t",
-                f"{total_dur:.4f}",
-                "-i",
-                timeline.music_path,
-            ]
+            mux_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(video_joined), *music_ss_args, "-i", final_audio_src]
             for png_p, _, _ in overlay_inputs:
                 mux_cmd += ["-loop", "1", "-i", str(png_p)]
 
@@ -305,7 +382,7 @@ def render_timeline(
                 "-map",
                 "1:a:0",
                 "-af",
-                af,
+                af_final,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -325,34 +402,12 @@ def render_timeline(
             ]
         else:
             mux_cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(video_joined),
-                "-ss",
-                f"{timeline.music_offset:.4f}",
-                "-t",
-                f"{total_dur:.4f}",
-                "-i",
-                timeline.music_path,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-af",
-                af,
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(out_p),
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(video_joined), *music_ss_args, "-i", final_audio_src,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-af", af_final,
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-shortest", "-movflags", "+faststart", str(out_p),
             ]
 
         run_cmd(mux_cmd, timeout=300)

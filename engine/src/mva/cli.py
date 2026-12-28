@@ -94,6 +94,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         target_duration=args.duration,
         seed=args.seed,
         long_edge=args.long_edge,
+        tone=args.tone,
+        hero_clip=args.hero_clip,
+        keep_clip_audio=not args.no_clip_audio,
+        enable_micro_loops=not args.no_micro_loops,
     )
 
     out_dir = Path(args.out)
@@ -196,6 +200,10 @@ def _cmd_auto(args: argparse.Namespace) -> int:
         target_duration=args.duration,
         seed=args.seed,
         long_edge=args.long_edge,
+        tone=args.tone,
+        hero_clip=args.hero_clip,
+        keep_clip_audio=not args.no_clip_audio,
+        enable_micro_loops=not args.no_micro_loops,
     )
     (out_dir / "STORYBOARD.md").write_text(render_storyboard_markdown(timelines), encoding="utf-8")
 
@@ -231,6 +239,10 @@ def _cmd_auto(args: argparse.Namespace) -> int:
                     target_duration=args.duration,
                     seed=args.seed + attempt * 29,
                     long_edge=args.long_edge,
+                    tone=args.tone,
+                    hero_clip=args.hero_clip,
+                    keep_clip_audio=not args.no_clip_audio,
+                    enable_micro_loops=not args.no_micro_loops,
                     strict_action_boost=action_boost,
                     drop_pace_boost=drop_boost,
                 )
@@ -368,6 +380,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--duration", type=float, default=None)
     sp.add_argument("--seed", type=int, default=42)
     sp.add_argument("--long-edge", type=int, default=1280)
+    sp.add_argument("--tone", choices=["cinematic", "ironic_meme", "dance_hype"], default="cinematic")
+    sp.add_argument("--hero-clip", default=None, help="Clip ID or filename substring to anchor every Chorus/Drop")
+    sp.add_argument("--no-clip-audio", action="store_true", help="Disable pre-drop diegetic audio punch-ins")
+    sp.add_argument("--no-micro-loops", action="store_true", help="Disable 2-beat ping-pong bounce loops")
     sp.set_defaults(func=_cmd_plan)
 
     sp = sub.add_parser("validate", help="Validate and optionally repair a TimelineIR JSON")
@@ -418,6 +434,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-critique", action="store_true")
     sp.add_argument("--no-lyrics", action="store_true")
     sp.add_argument("--min-score", type=float, default=80.0)
+    sp.add_argument("--tone", choices=["cinematic", "ironic_meme", "dance_hype"], default="cinematic")
+    sp.add_argument("--hero-clip", default=None, help="Clip ID or filename substring to anchor every Chorus/Drop")
+    sp.add_argument("--no-clip-audio", action="store_true", help="Disable pre-drop diegetic audio punch-ins")
+    sp.add_argument("--no-micro-loops", action="store_true", help="Disable 2-beat ping-pong bounce loops")
     sp.set_defaults(func=_cmd_auto)
 
     return p
