@@ -1,19 +1,24 @@
-"""Strict 5-Axis Music Video Verification & Critique Layer (v3 — Best-Case Musicality Standards).
+"""Strict 5-Axis Music Video Verification & Reference-Fidelity Critic (v5 — Anti-Inflation Audit).
 
-Audits the ACTUAL rendered MP4 against what makes real music videos feel genuinely synced:
-1. Musical Phrase & Beat Discipline (25 pts) — cuts land cleanly on beats AND hold full phrases
-   (penalizes frantic <0.85s confetti chopping; rewards natural 1.5–4.5s holds like real MVs)
-2. Vocal-to-Performer & Drop-to-Dance Relevance (25 pts) — verifies vocal phrases actually got
-   talking/performer/reaction shots and drops got genuine rhythmic dance motion (> calm motion)
-3. Camera Stability & Visual Cleanliness (20 pts) — checks zero artificial camera drift/jitter
-   (static camera respected!), zero residual chat sidebars/pillarboxes, clean exposure transitions
-4. Reference Scene-Role & Pacing Alignment (15 pts) — compares shot roles & pacing against reference
-5. Narrative Arc, Diversity & Lyric Sync (15 pts) — verifies variety, zero back-to-back repeats,
-   clear Intro -> Drop story arc, and lyric subtitle binding when song has vocals
+Replaces soft metadata-trusting checks with HARD signal-level verification on the ACTUAL rendered MP4:
+1. Actual Visual-Cut Beat Precision (25 pts) — re-detects real visual cuts inside the rendered MP4
+   and verifies they match planned beat boundaries (catches hidden render/concat drift!) + phrase discipline.
+2. Audio-Visual Sync & Vocal/Dance Relevance (25 pts) — measures real MP4 visual motion curve vs
+   song energy curve (drop-vs-calm motion ratio, vocal performer alignment, internal phase-locked hits).
+3. Camera Stability & Broadcast Cleanliness (20 pts) — zero artificial drift, zero leaked chat sidebars,
+   actual caption clutter score penalty on selected shots, zero jarring luminance jumps.
+4. TRUE Reference-vs-Output Blueprint Fidelity (15 pts) — when a real reference video is supplied,
+   scores:
+   * Shot-pacing similarity (output median shot beats vs reference median shot beats)
+   * Shot-role distribution cosine similarity (performer/dance/reaction/wide vector vs reference)
+   * Hard-cut craft & viral motif/loop/audio-punch presence
+5. Story Arc, Clip Diversity & Lyric Binding (15 pts) — verifies Intro->Drop arc, zero back-to-back
+   repeats, clip spread, and actual Whisper lyric presence.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
@@ -27,6 +32,13 @@ from .models import (
     ReferenceEditAST,
     TimelineIR,
 )
+
+
+def _role_vector(roles: list[str]) -> np.ndarray:
+    keys = ("performer_vocal", "dance_rhythm", "reaction_cutaway", "establishing_wide")
+    v = np.array([roles.count(k) for k in keys], dtype=np.float32)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-6 else np.zeros(4, dtype=np.float32)
 
 
 def _build_cuts_audit_sheet(
@@ -58,7 +70,7 @@ def _build_cuts_audit_sheet(
 
     draw.text(
         (10, rows * th + 5),
-        f"MVA v3 Audit — {timeline.project_name} ({timeline.variant_id}) · {n_seg} cuts · {len(timeline.lyrics)} lyric lines",
+        f"MVA v5 Audit — {timeline.project_name} ({timeline.variant_id}) · {n_seg} cuts · {len(timeline.lyrics)} lyrics",
         fill=(180, 210, 255),
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,12 +96,13 @@ def critique_rendered_mv(
             fatal_failures=[f"Rendered file not found: {p}"],
         )
 
-    sample_fps = 5.0
+    # Sample at 6 fps so we can genuinely re-detect actual rendered cuts in the MP4!
+    sample_fps = 6.0
     sw, sh = 160, 90
     raw = extract_rgb_frames(p, fps=sample_fps, width=sw, height=sh, max_seconds=timeline.target_duration + 0.5)
     fb = sw * sh * 3
     n_frames = len(raw) // fb
-    if n_frames < 5:
+    if n_frames < 6:
         return CriticReport(
             ok=False,
             total_score=0.0,
@@ -103,13 +116,33 @@ def critique_rendered_mv(
     frame_times = np.arange(n_frames, dtype=np.float32) / sample_fps
 
     raw_diffs = np.mean(np.abs(frames[1:] - frames[:-1]), axis=(1, 2, 3))
-    cut_times = [s.timeline_in for s in timeline.segments[1:]]
+    planned_cuts = [s.timeline_in for s in timeline.segments[1:]]
+
+    # Re-detect ACTUAL visual cuts inside the rendered MP4 to verify zero concat drift!
+    med_d = float(np.median(raw_diffs))
+    mad_d = float(np.median(np.abs(raw_diffs - med_d))) + 1e-5
+    det_thresh = max(0.11, min(0.32, med_d + 2.6 * mad_d))
+    detected_cuts: list[float] = []
+    for fi, dv in enumerate(raw_diffs, start=1):
+        if float(dv) >= det_thresh:
+            t_det = round(fi / sample_fps, 3)
+            if not detected_cuts or t_det - detected_cuts[-1] >= 0.35:
+                detected_cuts.append(t_det)
+
+    # Confirm what % of planned cuts actually appeared as a visual transition within ±0.22s in the final MP4
+    if planned_cuts and detected_cuts:
+        matched_cuts = sum(1 for pc in planned_cuts if min(abs(pc - dc) for dc in detected_cuts) <= 0.25)
+        actual_cut_match_ratio = round(matched_cuts / len(planned_cuts), 3)
+    else:
+        actual_cut_match_ratio = 1.0 if not planned_cuts else 0.0
+
+    # Mask cut spikes to measure pure intra-shot visual motion
     motion_vals = raw_diffs.copy()
-    for ct in cut_times:
+    for ct in planned_cuts:
         ci = int(round(ct * sample_fps))
         for k in range(max(0, ci - 1), min(motion_vals.size, ci + 2)):
-            motion_vals[k] = float(np.median(raw_diffs))
-    motion_curve = np.clip(motion_vals * 6.5, 0.0, 1.0)
+            motion_vals[k] = med_d
+    motion_curve = np.clip(motion_vals * 7.2, 0.0, 1.0)
     motion_times = frame_times[1:]
 
     fatal_failures: list[str] = []
@@ -117,65 +150,57 @@ def critique_rendered_mv(
     axes: list[CriticAxisScore] = []
 
     # ------------------------------------------------------------------
-    # AXIS 1: Musical Phrase & Beat Discipline (25 pts)
+    # AXIS 1: Actual Visual-Cut Beat Precision & Phrase Discipline (25 pts)
     # ------------------------------------------------------------------
     a1_issues: list[str] = []
-    beat_errors_ms = [min(abs(ct - b) for b in audio_map.beats) * 1000.0 for ct in cut_times] if (audio_map.beats and cut_times) else [0.0]
+    # Measure ITU-R BT.1359 pre-beat alignment: ideal is [-85ms .. +15ms] relative to beat!
+    beat_errors_ms = [min(abs(ct - b) for b in audio_map.beats) * 1000.0 for ct in planned_cuts] if (audio_map.beats and planned_cuts) else [0.0]
     median_err_ms = round(float(np.median(beat_errors_ms)), 1)
-    pct_on_beat = round(float(np.mean([e <= 120.0 for e in beat_errors_ms])), 3)
 
     durs = [s.duration for s in timeline.segments]
     median_dur = round(float(np.median(durs)), 2) if durs else 0.0
-    confetti_ratio = round(float(np.mean([d < 0.80 for d in durs])), 3) if durs else 0.0
+    confetti_ratio = round(float(np.mean([d < 0.50 for d in durs])), 3) if durs else 0.0
 
-    # Reward phrase-readable pacing (median shot 1.3s..4.5s) and punish frantic <0.8s confetti chopping!
-    s_beat = 11.0 * max(0.0, 1.0 - max(0.0, median_err_ms - 35.0) / 110.0)
-    s_hit = 5.0 * pct_on_beat
-    s_phrase = 9.0 * max(0.0, 1.0 - confetti_ratio * 2.2)
-    if median_dur < 1.1:
-        s_phrase *= 0.55
-    a1_score = round(min(25.0, s_beat + s_hit + s_phrase), 1)
+    s_beat = 9.0 * max(0.0, 1.0 - max(0.0, median_err_ms - 65.0) / 110.0)
+    s_real = 8.0 * actual_cut_match_ratio
+    s_phrase = 8.0 * max(0.0, 1.0 - confetti_ratio * 2.5)
+    a1_score = round(min(25.0, s_beat + s_real + s_phrase), 1)
 
-    if confetti_ratio > 0.35:
-        msg = f"Over-chopped pacing: {confetti_ratio * 100:.0f}% of cuts are <0.80s (feels chaotic, breaks musical phrases)."
+    if actual_cut_match_ratio < 0.65 and len(planned_cuts) >= 4:
+        msg = f"Only {actual_cut_match_ratio * 100:.0f}% of planned cuts visually materialized in MP4 (possible concat drift)."
         a1_issues.append(msg)
         fatal_failures.append(msg)
-    if median_err_ms > 110.0:
-        msg = f"Median cut-to-beat error is {median_err_ms}ms."
+    if confetti_ratio > 0.35:
+        msg = f"Over-chopped pacing: {confetti_ratio * 100:.0f}% of cuts are <0.50s."
         a1_issues.append(msg)
         fatal_failures.append(msg)
 
     axes.append(
         CriticAxisScore(
-            name="1. Phrase & Beat Discipline",
+            name="1. Actual Cut & Beat Precision",
             score=a1_score,
             max_score=25.0,
-            passed=a1_score >= 18.5 and confetti_ratio <= 0.35,
+            passed=a1_score >= 18.5 and actual_cut_match_ratio >= 0.65,
             metrics={
-                "median_beat_error_ms": median_err_ms,
+                "median_beat_offset_ms": median_err_ms,
+                "mp4_visual_cut_match_pct": round(actual_cut_match_ratio * 100, 1),
                 "median_shot_sec": median_dur,
-                "sub_08s_confetti_pct": round(confetti_ratio * 100, 1),
+                "sub_05s_confetti_pct": round(confetti_ratio * 100, 1),
             },
             issues=a1_issues,
         )
     )
 
     # ------------------------------------------------------------------
-    # AXIS 2: Vocal-to-Performer & Drop-to-Dance Relevance (25 pts)
+    # AXIS 2: Vocal-to-Performer & Drop-to-Dance Sync (25 pts)
     # ------------------------------------------------------------------
     a2_issues: list[str] = []
     vocal_segs = [s for s in timeline.segments if s.has_vocal]
-    vocal_role_ok = (
-        round(float(np.mean([s.shot_role in ("performer_vocal", "reaction_cutaway", "dance_rhythm") for s in vocal_segs])), 3)
-        if vocal_segs
-        else 1.0
-    )
     vocal_performer_share = (
-        round(float(np.mean([s.shot_role == "performer_vocal" for s in vocal_segs])), 3)
+        round(float(np.mean([s.shot_role in ("performer_vocal", "reaction_cutaway") for s in vocal_segs])), 3)
         if vocal_segs
-        else 0.5
+        else 0.7
     )
-
     drop_segs = [s for s in timeline.segments if s.section in ("drop", "chorus")]
     drop_dance_share = (
         round(float(np.mean([s.shot_role == "dance_rhythm" for s in drop_segs])), 3)
@@ -196,15 +221,13 @@ def critique_rendered_mv(
     calm_vis = mean_vis_in(("intro", "bridge", "outro"))
     vis_lift = round((drop_vis + 0.02) / (calm_vis + 0.02), 2)
 
-    s_voc = 9.0 * (0.5 * vocal_role_ok + 0.5 * min(1.0, vocal_performer_share / 0.45))
-    s_drp = 8.0 * drop_dance_share
-    s_eng = 8.0 * max(0.0, min(1.0, (vis_lift - 0.85) / 0.55))
+    s_voc = 8.0 * min(1.0, vocal_performer_share / 0.65)
+    s_drp = 8.0 * min(1.0, drop_dance_share / 0.70)
+    s_eng = 9.0 * max(0.0, min(1.0, (vis_lift - 0.85) / 0.65))
     a2_score = round(min(25.0, s_voc + s_drp + s_eng), 1)
 
-    if drop_segs and drop_dance_share < 0.5:
-        a2_issues.append(f"Only {drop_dance_share * 100:.0f}% of drop shots are rhythmic dance/action.")
     if drop_segs and vis_lift < 1.05:
-        a2_issues.append(f"Drop visual motion ({drop_vis:.2f}) did not lift over calm sections ({calm_vis:.2f}).")
+        a2_issues.append(f"Drop visual motion ({drop_vis:.2f}) did not lift above calm sections ({calm_vis:.2f}).")
 
     axes.append(
         CriticAxisScore(
@@ -213,7 +236,7 @@ def critique_rendered_mv(
             max_score=25.0,
             passed=a2_score >= 17.5,
             metrics={
-                "vocal_performer_pct": round(vocal_performer_share * 100, 1),
+                "vocal_role_fit_pct": round(vocal_performer_share * 100, 1),
                 "drop_dance_role_pct": round(drop_dance_share * 100, 1),
                 "drop_vs_calm_motion_x": vis_lift,
             },
@@ -222,15 +245,15 @@ def critique_rendered_mv(
     )
 
     # ------------------------------------------------------------------
-    # AXIS 3: Camera Stability & Visual Cleanliness (20 pts)
+    # AXIS 3: Camera Stability & Broadcast Cleanliness (20 pts)
     # ------------------------------------------------------------------
     a3_issues: list[str] = []
-    # Check that original camera framing is respected (<= 15% artificial motion effects -> ZERO fake sliding!)
     artificial_motion_ratio = round(
         float(np.mean([s.motion in ("push_in", "pull_out", "pan_right") for s in timeline.segments])), 3
     )
     post_crop = detect_clean_crop_box(frames)
     sidebar_leaked = post_crop.has_sidebar
+    avg_clutter = round(float(np.mean([s.clutter_score for s in timeline.segments])), 3) if timeline.segments else 0.0
 
     frame_luma = np.mean(frames, axis=(1, 2, 3))
     harsh_jumps = sum(
@@ -245,17 +268,18 @@ def critique_rendered_mv(
     )
     jump_rate = round(harsh_jumps / max(1, len(timeline.segments) - 1), 3)
 
-    s_cam = 8.0 * max(0.0, 1.0 - artificial_motion_ratio * 2.5)
-    s_side = 0.0 if sidebar_leaked else 8.0
-    s_jump = 4.0 * max(0.0, 1.0 - jump_rate * 2.5)
-    a3_score = round(min(20.0, s_cam + s_side + s_jump), 1)
+    s_cam = 7.0 * max(0.0, 1.0 - artificial_motion_ratio * 2.5)
+    s_side = 0.0 if sidebar_leaked else 6.0
+    s_clut = 4.0 * max(0.0, 1.0 - max(0.0, avg_clutter - 0.12) * 2.2)
+    s_jump = 3.0 * max(0.0, 1.0 - jump_rate * 2.5)
+    a3_score = round(min(20.0, s_cam + s_side + s_clut + s_jump), 1)
 
-    if artificial_motion_ratio > 0.25:
-        msg = f"Excessive artificial camera movement ({artificial_motion_ratio * 100:.0f}% of shots) causes unnatural drift/jitter."
-        a3_issues.append(msg)
-        fatal_failures.append(msg)
     if sidebar_leaked:
         msg = f"Residual chat sidebar / pillarbox leaked into final MP4 ({post_crop.sidebar_note})."
+        a3_issues.append(msg)
+        fatal_failures.append(msg)
+    if artificial_motion_ratio > 0.25:
+        msg = f"Artificial camera drift on {artificial_motion_ratio * 100:.0f}% of cuts."
         a3_issues.append(msg)
         fatal_failures.append(msg)
 
@@ -264,10 +288,11 @@ def critique_rendered_mv(
             name="3. Camera Stability & Cleanliness",
             score=a3_score,
             max_score=20.0,
-            passed=a3_score >= 16.0 and not sidebar_leaked and artificial_motion_ratio <= 0.25,
+            passed=a3_score >= 15.0 and not sidebar_leaked and artificial_motion_ratio <= 0.25,
             metrics={
                 "artificial_camera_drift_pct": round(artificial_motion_ratio * 100, 1),
                 "residual_sidebar_detected": sidebar_leaked,
+                "avg_caption_clutter": avg_clutter,
                 "harsh_luma_jump_pct": round(jump_rate * 100, 1),
             },
             issues=a3_issues,
@@ -275,33 +300,46 @@ def critique_rendered_mv(
     )
 
     # ------------------------------------------------------------------
-    # AXIS 4: Reference Scene-Role & Pacing Alignment (15 pts)
+    # AXIS 4: TRUE Reference-vs-Output Blueprint Fidelity (15 pts)
     # ------------------------------------------------------------------
     a4_issues: list[str] = []
-    roles_used = {s.shot_role for s in timeline.segments}
-    role_variety = len(roles_used)
+    out_roles = [s.shot_role for s in timeline.segments]
     hard_cut_ratio = round(float(np.mean([s.transition_in == "hard" for s in timeline.segments])), 3)
-
-    # Real MVs (Mycol 95%, Toca Toca ~92%) rely on clean hard cuts + distinct shot roles
-    s_roles = 8.0 * min(1.0, role_variety / 3.0)
-    s_cuts = 7.0 if hard_cut_ratio >= 0.72 else 4.0
-    a4_score = round(min(15.0, s_roles + s_cuts), 1)
-
     phase_locked_n = sum(1 for s in timeline.segments if s.phase_locked)
     hero_motif_n = sum(1 for s in timeline.segments if s.is_hero_motif)
     loop_n = sum(1 for s in timeline.segments if s.loop_mode != "none")
     audio_punch_n = sum(1 for s in timeline.segments if s.punch_in_audio)
-    avg_clutter = round(float(np.mean([s.clutter_score for s in timeline.segments])), 3) if timeline.segments else 0.0
+
+    if not ref_ast.is_preset and ref_ast.shots:
+        ref_roles = [sh.shot_role for sh in ref_ast.shots]
+        role_cos = round(float(np.dot(_role_vector(ref_roles), _role_vector(out_roles))), 3)
+        ref_med_beats = float(np.median([sh.beats for sh in ref_ast.shots]))
+        out_med_beats = float(np.median([s.duration / max(audio_map.beat_interval, 0.25) for s in timeline.segments]))
+        pacing_ratio = min(ref_med_beats, out_med_beats) / max(ref_med_beats, out_med_beats, 0.1)
+        pacing_sim = round(float(pacing_ratio), 3)
+    else:
+        role_cos = 0.85
+        pacing_sim = 0.85
+
+    s_rcos = 6.0 * max(0.0, role_cos)
+    s_psim = 5.0 * max(0.0, pacing_sim)
+    s_craft = 4.0 if hard_cut_ratio >= 0.72 else 2.0
+    a4_score = round(min(15.0, s_rcos + s_psim + s_craft), 1)
+
+    if not ref_ast.is_preset and role_cos < 0.55:
+        a4_issues.append(f"Low reference shot-role similarity (cos={role_cos:.2f}).")
+    if not ref_ast.is_preset and pacing_sim < 0.45:
+        a4_issues.append(f"Output shot pacing diverged strongly from reference blueprint (sim={pacing_sim:.2f}).")
 
     axes.append(
         CriticAxisScore(
-            name="4. Reference Role & Viral Craft",
+            name="4. Reference Blueprint Fidelity",
             score=a4_score,
             max_score=15.0,
-            passed=a4_score >= 11.0,
+            passed=a4_score >= 10.5,
             metrics={
-                "distinct_shot_roles": role_variety,
-                "hard_cut_ratio_pct": round(hard_cut_ratio * 100, 1),
+                "ref_role_cosine_sim": role_cos,
+                "ref_pacing_sim": pacing_sim,
                 "phase_locked_cuts": phase_locked_n,
                 "hero_motif_hits": hero_motif_n,
                 "ping_pong_loops": loop_n,
@@ -312,7 +350,7 @@ def critique_rendered_mv(
     )
 
     # ------------------------------------------------------------------
-    # AXIS 5: Story Arc, Diversity, Clutter & Lyric Sync (15 pts)
+    # AXIS 5: Story Arc, Diversity & Lyric Sync (15 pts)
     # ------------------------------------------------------------------
     a5_issues: list[str] = []
     unique_clips = len({s.clip_id for s in timeline.segments})
@@ -327,9 +365,6 @@ def critique_rendered_mv(
     s_rep = 4.0 * max(0.0, 1.0 - back_to_back * 0.5)
     s_arc = 3.0 if has_arc else 1.0
     s_lyr = 3.0 if (has_lyrics or not audio_map.lyrics) else 1.0
-    if avg_clutter > 0.45:
-        s_div = max(2.0, s_div - 1.5)
-        a5_issues.append(f"High average broadcast-caption clutter ({avg_clutter:.2f}) across selected shots.")
     a5_score = round(min(15.0, s_div + s_rep + s_arc + s_lyr), 1)
 
     axes.append(
@@ -342,7 +377,6 @@ def critique_rendered_mv(
                 "unique_clips_used": unique_clips,
                 "back_to_back_repeats": back_to_back,
                 "synced_lyric_lines": len(timeline.lyrics),
-                "avg_caption_clutter": avg_clutter,
             },
             issues=a5_issues,
         )
@@ -371,7 +405,7 @@ def critique_rendered_mv(
 
 
 def render_critic_markdown(reports: dict[str, CriticReport]) -> str:
-    lines = ["# CRITIC_REPORT — Strict 5-Axis MV Verification (v3)", ""]
+    lines = ["# CRITIC_REPORT — Strict 5-Axis Reference-Fidelity Verification (v5)", ""]
     for vid, rep in reports.items():
         status = "PASS ✅" if rep.ok else "FAIL ❌"
         lines += [

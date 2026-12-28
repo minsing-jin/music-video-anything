@@ -416,6 +416,38 @@ def render_timeline(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def render_side_by_side_compare(
+    reference_path: str | Path,
+    remake_path: str | Path,
+    output_path: str | Path,
+    max_seconds: float = 45.0,
+) -> Path:
+    """Build a rea-video-style side-by-side comparison video (Left: Reference, Right: Our MV Remake)
+    using the remake's audio track so the user can visually judge cut timing & role fidelity instantly!
+    """
+    out_p = Path(output_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fc = (
+        "[0:v]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:black,setsar=1[left];"
+        "[1:v]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:black,setsar=1[right];"
+        "[left][right]hstack=inputs=2,format=yuv420p[vout]"
+    )
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-t", f"{max_seconds:.2f}", "-i", str(reference_path),
+            "-t", f"{max_seconds:.2f}", "-i", str(remake_path),
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart",
+            str(out_p),
+        ],
+        timeout=180,
+    )
+    return out_p
+
+
 def run_render_qa(output_path: Path, expected_duration: float) -> RenderQAReport:
     info = probe_media(output_path)
     streams = info.get("streams", [])

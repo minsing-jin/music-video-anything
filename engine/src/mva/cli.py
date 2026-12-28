@@ -16,8 +16,8 @@ from .fetcher import fetch_audio_url, fetch_video_url, is_url
 from .indexer import index_clips_folder, render_clip_index_summary
 from .models import AspectRatio, AudioMap, ClipIndex, CriticReport, ReferenceEditAST, TimelineIR
 from .presets import get_preset, list_presets
-from .reference import analyze_reference_video, render_direction_markdown
-from .renderer import render_timeline
+from .reference import analyze_reference_video, render_direction_markdown, render_video_md_blueprint
+from .renderer import render_side_by_side_compare, render_timeline
 from .validator import validate_and_repair_timeline
 
 
@@ -59,9 +59,11 @@ def _cmd_analyze_ref(args: argparse.Namespace) -> int:
 
     ast_path = out_dir / "reference_ast.json"
     dir_path = out_dir / "MV_DIRECTION.md"
+    vmd_path = out_dir / "VIDEO.md"
     _write_json(ast_path, ast.model_dump())
     dir_path.write_text(render_direction_markdown(ast), encoding="utf-8")
-    print(json.dumps({"ast": str(ast_path), "direction_md": str(dir_path), "cuts_per_min": ast.cuts_per_min, "look": ast.preferred_look}, ensure_ascii=False))
+    vmd_path.write_text(render_video_md_blueprint(ast), encoding="utf-8")
+    print(json.dumps({"ast": str(ast_path), "direction_md": str(dir_path), "video_md": str(vmd_path), "shots": len(ast.shots), "cuts_per_min": ast.cuts_per_min, "look": ast.preferred_look}, ensure_ascii=False))
     return 0
 
 
@@ -185,7 +187,7 @@ def _cmd_auto(args: argparse.Namespace) -> int:
         ref_ast = get_preset(args.preset or "kpop_hype_drop")
     _write_json(out_dir / "reference_ast.json", ref_ast.model_dump())
     (out_dir / "MV_DIRECTION.md").write_text(render_direction_markdown(ref_ast), encoding="utf-8")
-
+    (out_dir / "VIDEO.md").write_text(render_video_md_blueprint(ref_ast), encoding="utf-8")
     cidx = index_clips_folder(args.clips, sheets_dir=out_dir / "contact_sheets")
     _write_json(out_dir / "clip_index.json", cidx.model_dump())
     (out_dir / "clip_index_summary.md").write_text(render_clip_index_summary(cidx), encoding="utf-8")
@@ -303,11 +305,25 @@ def _cmd_auto(args: argparse.Namespace) -> int:
     critic_md_path = out_dir / "CRITIC_REPORT.md"
     if critic_reports:
         critic_md_path.write_text(render_critic_markdown(critic_reports), encoding="utf-8")
+    compare_mp4: Path | None = None
+    if not args.skip_render and ref_ast.source_path and Path(ref_ast.source_path).exists() and final_timelines:
+        first_mp4 = rendered_map.get(final_timelines[0].variant_id)
+        if first_mp4 and first_mp4.exists():
+            try:
+                compare_mp4 = render_side_by_side_compare(
+                    ref_ast.source_path,
+                    first_mp4,
+                    cuts_dir / "compare_ref_vs_remake.mp4",
+                    max_seconds=min(45.0, amap.duration),
+                )
+            except Exception:
+                compare_mp4 = None
     preview_html = export_preview_html(final_timelines, amap, ref_ast, rendered_map, out_dir / "preview.html")
-
     manifest = {
         "ok": all(q["ok"] for q in qa_results) if qa_results else True,
         "critic_all_passed": all(r.ok for r in critic_reports.values()) if critic_reports else None,
+        "video_md": str(out_dir / "VIDEO.md"),
+        "compare_mp4": str(compare_mp4) if compare_mp4 else None,
         "out_dir": str(out_dir),
         "audio": {
             "bpm": amap.bpm,

@@ -263,6 +263,48 @@ def _build_phrase_slots(
     return slots
 
 
+def _build_reference_blueprint_slots(
+    audio_map: AudioMap,
+    ref_ast: ReferenceEditAST,
+    max_dur: float,
+) -> list[tuple[float, float, bool, str, bool, ShotRole, str, float, TransitionType]]:
+    """1:1 Shot-by-Shot Reference Blueprint Cloning (inspired by JuneYaooo/rea-video VIDEO.md).
+    Replays the reference video's EXACT shot-by-shot beat durations, roles, shot scales, motion targets,
+    and transitions onto the target song's beat grid (looping cleanly if target song is longer).
+    """
+    valid_lyrics = [l for l in audio_map.lyrics if l.start < max_dur - 0.3]
+    bi = audio_map.beat_interval
+    out: list[tuple[float, float, bool, str, bool, ShotRole, str, float, TransitionType]] = []
+
+    cur = 0.0
+    shot_ptr = 0
+    n_ref = len(ref_ast.shots)
+    while cur < max_dur - 0.45 and len(out) < 120:
+        rshot = ref_ast.shots[shot_ptr % n_ref]
+        shot_ptr += 1
+        desired_dur = max(0.55, min(6.0, rshot.beats * bi))
+        raw_end = min(max_dur, cur + desired_dur)
+        if max_dur - raw_end < 0.65:
+            raw_end = max_dur
+            is_al = True
+        else:
+            snapped, is_al = _snap_to_nearest_beat(raw_end, audio_map.beats, max_shift=min(0.28, bi * 0.48))
+            if snapped - cur >= 0.48 and max_dur - snapped >= 0.45:
+                raw_end = snapped
+            else:
+                raw_end = round(raw_end, 4)
+
+        if raw_end - cur < 0.40:
+            break
+        overlapping = [ln for ln in valid_lyrics if min(raw_end, ln.end) - max(cur, ln.start) >= 0.30]
+        lyric_txt = " ".join(ln.text for ln in overlapping[:2]).strip()
+        vocal_e = _sample_curve(audio_map.energy_times, audio_map.vocal_curve, cur, raw_end, default=0.35)
+        has_vocal = bool(overlapping) or (vocal_e >= 0.48)
+        out.append((round(cur, 4), round(raw_end, 4), is_al or cur == 0.0, lyric_txt, has_vocal, rshot.shot_role, rshot.shot_size, rshot.motion_score, rshot.transition_in))
+        cur = raw_end
+    return out
+
+
 def _select_chorus_hero_bank(
     usable: list[IndexedClip],
     preferred_hero_clip: str | None = None,
@@ -402,15 +444,25 @@ def direct_single_variant(
     rng = random.Random(h_seed)
 
     max_dur = min(audio_map.duration, target_duration) if target_duration else audio_map.duration
-    slots = _build_phrase_slots(audio_map, max_dur=max_dur, profile=profile)
+    use_blueprint = (
+        profile.style_key == "story_phrase_reference"
+        and not ref_ast.is_preset
+        and len(ref_ast.shots) >= 4
+    )
+    if use_blueprint:
+        bp_slots = _build_reference_blueprint_slots(audio_map, ref_ast, max_dur=max_dur)
+        slots_for_drop = [(s[0], s[1], s[2], s[3], s[4]) for s in bp_slots]
+    else:
+        bp_slots = None
+        slots_for_drop = _build_phrase_slots(audio_map, max_dur=max_dur, profile=profile)
+
     hero_clip_id, hero_bank = _select_chorus_hero_bank(usable, preferred_hero_clip=hero_clip)
     hero_bank_set = set(hero_bank)
 
-    # Identify the single best pre-drop slot index for an iconic Diegetic Audio Punch-In (like Bully Maguire / JoJo MAD!)
     pre_drop_slot_idx: int | None = None
     if keep_clip_audio and audio_map.drops:
         main_drop = max(audio_map.drops) if max(audio_map.drops) < max_dur - 2.0 else audio_map.drops[0]
-        for s_i, (t_in, t_out, _, _, _) in enumerate(slots):
+        for s_i, (t_in, t_out, _, _, _) in enumerate(slots_for_drop):
             if t_in < main_drop <= t_out + 0.6 and (t_out - t_in) >= 0.9:
                 pre_drop_slot_idx = max(0, s_i - 1) if t_out > main_drop + 0.4 else s_i
                 break
@@ -425,11 +477,17 @@ def direct_single_variant(
     prev_section: SectionLabel | None = None
     prev_trans: TransitionType = "hard"
 
-    for idx, (t_in, t_out, is_aligned, lyric_txt, has_vocal) in enumerate(slots):
+    for idx, base_slot in enumerate(slots_for_drop):
+        t_in, t_out, is_aligned, lyric_txt, has_vocal = base_slot
         slot_dur = round(t_out - t_in, 4)
         sec = _section_at(audio_map.sections, 0.5 * (t_in + t_out))
-        ref_role = _reference_role_at(ref_ast, norm_pos=t_in / max(max_dur, 0.5))
-        target_role = _decide_target_role(sec, has_vocal=has_vocal, slot_idx=idx, ref_role=ref_role, tone=tone)
+        if bp_slots is not None:
+            _, _, _, _, _, bp_role, bp_size, bp_motion, bp_trans = bp_slots[idx]
+            target_role = bp_role
+        else:
+            bp_size, bp_motion, bp_trans = None, None, None
+            ref_role = _reference_role_at(ref_ast, norm_pos=t_in / max(max_dur, 0.5))
+            target_role = _decide_target_role(sec, has_vocal=has_vocal, slot_idx=idx, ref_role=ref_role, tone=tone)
         is_drop_slot = sec.label in ("drop", "chorus")
         is_audio_hook_slot = (pre_drop_slot_idx is not None) and (idx == pre_drop_slot_idx)
 
@@ -439,14 +497,17 @@ def direct_single_variant(
                 continue
             for wi, win in enumerate(clip.windows):
                 sc = 0.0
-                # 1. Role matching
+                # 1. Exact Blueprint Role & Shot-Scale & Motion-Energy Matching (rea-video 1:1 remake!)
                 if win.shot_role == target_role:
-                    sc += 4.2
+                    sc += 4.8 if bp_slots is not None else 4.2
                 elif target_role == "performer_vocal" and win.speech_activity >= 0.25:
                     sc += 2.4
                 elif target_role == "dance_rhythm" and win.motion_score >= 0.30:
                     sc += 2.4
-
+                if bp_size is not None and clip.shot_size == bp_size:
+                    sc += 1.6
+                if bp_motion is not None:
+                    sc += (1.0 - abs(win.motion_score - bp_motion)) * 2.2
                 # 2. Kuleshov Semantic & Ironic Lyric Punchline Matching!
                 sc += _lyric_semantic_bonus(lyric_txt, win.semantic_tags, tone=tone)
 

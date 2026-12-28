@@ -51,17 +51,17 @@ class AudioMap(BaseModel):
     vocal_curve: list[float] = Field(default_factory=list)
     lyrics: list[LyricLine] = Field(default_factory=list)
     sections: list[AudioSection] = Field(default_factory=list)
-
-
 class ReferenceShot(BaseModel):
     shot_index: int
     start: float
     end: float
     duration: float
+    beats: float = 2.0
     avg_brightness: float
     avg_saturation: float
     motion_score: float
     shot_role: ShotRole = "performer_vocal"
+    shot_size: ShotSize = "medium"
     transition_in: TransitionType = "hard"
     on_beat: bool = False
 

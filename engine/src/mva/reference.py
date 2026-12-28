@@ -169,17 +169,20 @@ def analyze_reference_video(video_path: str | Path, max_seconds: float = 90.0) -
             s_role = "establishing_wide"
         else:
             s_role = "reaction_cutaway"
-
+        ref_bi = 60.0 / max(ref_bpm, 60.0)
+        shot_beats = round(max(0.5, sdur / ref_bi), 2)
         shots.append(
             ReferenceShot(
                 shot_index=idx,
                 start=t0,
                 end=t1,
                 duration=sdur,
+                beats=shot_beats,
                 avg_brightness=round(seg_b, 3),
                 avg_saturation=round(seg_s, 3),
                 motion_score=seg_motion,
                 shot_role=s_role,
+                shot_size=s_size,
                 transition_in=trans,
                 on_beat=on_beat,
             )
@@ -295,4 +298,46 @@ def render_direction_markdown(ast: ReferenceEditAST) -> str:
         f"3. Increase cut density by ~`{ast.drop_acceleration_ratio:.1f}x` at the song's primary drop/chorus.",
         "4. Never reuse the same source clip back-to-back; spread selections across the entire clip library.",
     ]
+    return "\n".join(lines) + "\n"
+def render_video_md_blueprint(ast: ReferenceEditAST) -> str:
+    """Emit a layered, open VIDEO.md shot-by-shot replication blueprint (inspired by JuneYaooo/rea-video).
+    Agents and the deterministic 1:1 blueprint director read this layer by layer without copying reference pixels.
+    """
+    role_counts: dict[str, int] = {}
+    size_counts: dict[str, int] = {}
+    for s in ast.shots:
+        role_counts[s.shot_role] = role_counts.get(s.shot_role, 0) + 1
+        size_counts[s.shot_size] = size_counts.get(s.shot_size, 0) + 1
+
+    lines = [
+        f"# VIDEO.md — Shot-by-Shot Replication Blueprint: {ast.source_name}",
+        "",
+        "## Layer 1 · Overview",
+        f"- **Duration**: `{ast.duration:.2f}s` | **Aspect**: `{ast.aspect}` | **FPS**: `{ast.fps}` | **BPM**: `{ast.bpm:.1f}`",
+        f"- **Total Shots**: `{len(ast.shots)}` (`{ast.cuts_per_min:.1f} cuts/min`, median `{ast.median_shot_sec:.2f}s`, range `{ast.min_shot_sec:.2f}s..{ast.max_shot_sec:.2f}s`)",
+        f"- **Color Grammar**: `{ast.preferred_look}` (`{ast.color_temp}`, luma `{ast.avg_brightness:.2f}`, sat `{ast.avg_saturation:.2f}`)",
+        "- **Role Distribution**: " + (", ".join(f"`{k}` ×{v}" for k, v in sorted(role_counts.items())) or "preset"),
+        "- **Shot-Size Distribution**: " + (", ".join(f"`{k}` ×{v}" for k, v in sorted(size_counts.items())) or "preset"),
+        "",
+        "## Layer 2 · Inferred Editing Rules",
+    ]
+    for pat in ast.patterns:
+        lines.append(f"- `{pat.rule_id}` (`{pat.kind}`): {pat.description}")
+
+    lines += [
+        "",
+        "## Layer 3 · Shot-by-Shot Blueprint (1:1 Replication Table)",
+        "",
+        "| Shot | Time | Dur | Beats | Role | Scale | Motion | Luma | Trans | On-Beat |",
+        "|---:|---|---:|---:|---|---|---:|---:|---|---:|",
+    ]
+    for s in ast.shots:
+        lines.append(
+            f"| `S{s.shot_index + 1:03d}` | {s.start:.2f}–{s.end:.2f}s | {s.duration:.2f}s | {s.beats:.1f}b | "
+            f"`{s.shot_role}` | `{s.shot_size}` | {s.motion_score:.2f} | {s.avg_brightness:.2f} | "
+            f"`{s.transition_in}` | {'✓' if s.on_beat else '·'} |"
+        )
+    if not ast.shots:
+        lines.append("| — | preset mode (no explicit reference shots) | — | — | — | — | — | — | — | — |")
+    lines.append("")
     return "\n".join(lines) + "\n"
