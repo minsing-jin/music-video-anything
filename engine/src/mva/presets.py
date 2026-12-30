@@ -24,8 +24,7 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
         color_temp="cool",
         avg_saturation=0.68,
         avg_brightness=0.56,
-        transition_mix={"hard": 0.68, "flash": 0.22, "wipe_left": 0.10},
-        motion_style="punch_beat",
+        transition_mix={"hard": 0.78, "flash": 0.22},
         patterns=[
             EditPattern(
                 rule_id="p1",
@@ -65,8 +64,7 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
         color_temp="warm",
         avg_saturation=0.42,
         avg_brightness=0.48,
-        transition_mix={"hard": 0.62, "dissolve": 0.26, "dip_black": 0.12},
-        motion_style="push_in",
+        transition_mix={"hard": 0.62, "dip_black": 0.38},
         patterns=[
             EditPattern(
                 rule_id="p1",
@@ -76,9 +74,9 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
             ),
             EditPattern(
                 rule_id="p2",
-                kind="emotional_dissolve",
-                description="Uses soft cross-dissolves at section shifts to carry narrative continuity.",
-                value=0.26,
+                kind="soft_section_change",
+                description="Dips through black at section changes.",
+                value=0.38,
             ),
             EditPattern(
                 rule_id="p3",
@@ -106,8 +104,7 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
         color_temp="cool",
         avg_saturation=0.52,
         avg_brightness=0.44,
-        transition_mix={"hard": 0.72, "dissolve": 0.14, "dip_black": 0.08, "flash": 0.06},
-        motion_style="push_in",
+        transition_mix={"hard": 0.86, "dip_black": 0.08, "flash": 0.06},
         patterns=[
             EditPattern(
                 rule_id="p1",
@@ -141,8 +138,7 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
         color_temp="neutral",
         avg_saturation=0.72,
         avg_brightness=0.54,
-        transition_mix={"hard": 0.58, "flash": 0.30, "wipe_left": 0.12},
-        motion_style="punch_beat",
+        transition_mix={"hard": 0.70, "flash": 0.30},
         patterns=[
             EditPattern(
                 rule_id="p1",
@@ -176,8 +172,7 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
         color_temp="warm",
         avg_saturation=0.36,
         avg_brightness=0.55,
-        transition_mix={"hard": 0.55, "dissolve": 0.30, "dip_black": 0.15},
-        motion_style="pull_out",
+        transition_mix={"hard": 0.55, "dip_black": 0.45},
         patterns=[
             EditPattern(
                 rule_id="p1",
@@ -187,9 +182,9 @@ PRESET_REGISTRY: dict[str, ReferenceEditAST] = {
             ),
             EditPattern(
                 rule_id="p2",
-                kind="emotional_dissolve",
-                description="High dissolve ratio creates dreamlike memory montage.",
-                value=0.30,
+                kind="soft_section_change",
+                description="Dips through black between chapters.",
+                value=0.45,
             ),
         ],
     ),

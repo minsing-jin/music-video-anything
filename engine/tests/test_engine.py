@@ -1,133 +1,149 @@
-"""End-to-end deterministic tests for mva-engine (audio, reference AST, indexer, director,
-validator anti-hallucination invariants, FFmpeg render QA, and OTIO/FCPXML/EDL exports).
-"""
+"""Engine tests on synthetic footage. The first run downloads the vision models (about 380 MB)."""
 
 from __future__ import annotations
 
 import json
+import subprocess
+import wave
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
+import numpy as np
 import pytest
-from mva.audio import analyze_audio
+
+from mva.audio import analyze_audio, find_song_offset
 from mva.critic import critique_rendered_mv
 from mva.demo import generate_demo_assets
 from mva.director import direct_variants
 from mva.exporters import export_edl, export_fcpxml, export_otio
 from mva.indexer import index_clips_folder
-from mva.presets import get_preset, list_presets
-from mva.reference import analyze_reference_video, render_direction_markdown
+from mva.presets import get_preset
+from mva.reference import analyze_reference_video
 from mva.renderer import render_timeline
 from mva.validator import validate_and_repair_timeline
 
+FRAME = 1 / 30
+
+
 @pytest.fixture(scope="module")
-def demo_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    root = tmp_path_factory.mktemp("mva_demo")
-    info = generate_demo_assets(root, duration=12.0)
-    return {
-        "root": Path(info["root"]),
-        "clips_dir": Path(info["clips_dir"]),
-        "song": Path(info["song_path"]),
-        "ref": Path(info["reference_path"]),
-    }
+def demo(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    root = tmp_path_factory.mktemp("demo")
+    info = generate_demo_assets(root, duration=16.0)
+    song = analyze_audio(info["song_path"])
+    ref = analyze_reference_video(info["reference_path"])
+    return SimpleNamespace(root=root, song_path=info["song_path"], ref_path=info["reference_path"], song=song, ref=ref,
+                           clips=index_clips_folder(info["clips_dir"]))
 
 
-def test_presets_available() -> None:
-    presets = list_presets()
-    assert len(presets) >= 5
-    ast = get_preset("kpop_hype_drop")
-    assert ast.is_preset is True
-    assert ast.cuts_per_min > 40
+def _click_track(path: Path, bpm: float, seconds: float, sr: int = 22050) -> np.ndarray:
+    y = np.zeros(int(seconds * sr), dtype=np.float32)
+    beats = np.arange(0.3, seconds - 0.1, 60.0 / bpm)
+    burst = np.random.default_rng(0).normal(size=int(0.03 * sr)) * np.exp(-np.linspace(0, 8, int(0.03 * sr)))
+    for b in beats:
+        i = int(b * sr)
+        y[i : i + len(burst)] += burst[: len(y) - i] * 0.5
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((np.clip(y, -1, 1) * 32000).astype(np.int16).tobytes())
+    return beats
 
 
-def test_audio_analyzer_detects_bpm_and_sections(demo_bundle: dict[str, Path]) -> None:
-    amap = analyze_audio(demo_bundle["song"])
-    assert 110.0 <= amap.bpm <= 130.0
-    assert len(amap.beats) >= 16
-    assert amap.sections[0].start == 0.0
-    assert abs(amap.sections[-1].end - amap.duration) < 0.05
+@pytest.mark.parametrize("bpm", [100.2, 126.0, 132.0])
+def test_beat_grid_does_not_drift_over_a_minute(tmp_path: Path, bpm: float) -> None:
+    truth = _click_track(tmp_path / "click.wav", bpm, 60.0)
+    song = analyze_audio(tmp_path / "click.wav")
+    assert abs(song.bpm - bpm) < 0.15
+    grid = np.array(song.beats)
+    assert max(np.abs(grid - t).min() for t in truth[4:-4]) < 0.03
 
 
-def test_reference_ast_and_direction_md(demo_bundle: dict[str, Path]) -> None:
-    ast = analyze_reference_video(demo_bundle["ref"])
-    assert len(ast.shots) >= 4
-    assert ast.cuts_per_min > 15
-    assert ast.drop_acceleration_ratio >= 1.0
-    md = render_direction_markdown(ast)
-    assert "MV_DIRECTION" in md
-    assert "No frames, footage, or audio are copied" in md
+def test_reference_shots_and_recurring_scenes(demo: SimpleNamespace) -> None:
+    starts = [s.start for s in demo.ref.shots]
+    for cut in (3.0, 5.0, 6.0, 6.5, 7.0, 7.5, 9.0):
+        assert min(abs(s - cut) for s in starts) <= 2 * FRAME, f"missed the cut at {cut}s"
+    group_at = lambda t: next(s.group for s in demo.ref.shots if s.start <= t < s.end)
+    assert group_at(1.0) == group_at(10.0), "the opening scene returns at the end"
+    assert group_at(1.0) != group_at(4.0)
 
 
-def test_clip_indexer_creates_contact_sheets(demo_bundle: dict[str, Path], tmp_path: Path) -> None:
-    sheets = tmp_path / "sheets"
-    cidx = index_clips_folder(demo_bundle["clips_dir"], sheets_dir=sheets)
-    assert cidx.clip_count == 6
-    assert all(c.duration >= 3.0 for c in cidx.clips)
-    assert all(c.contact_sheet_path and Path(c.contact_sheet_path).exists() for c in cidx.clips)
+def test_reference_with_the_same_recording_is_aligned(demo: SimpleNamespace, tmp_path: Path) -> None:
+    late = tmp_path / "late.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-ss", "2", "-i", demo.song_path, str(late)], check=True)
+    assert find_song_offset(late, demo.song_path) == pytest.approx(2.0, abs=0.03)
+    _click_track(tmp_path / "other.wav", 97.0, 16.0)
+    assert find_song_offset(tmp_path / "other.wav", demo.song_path) is None
 
 
-def test_validator_repairs_hallucinated_timecodes(demo_bundle: dict[str, Path]) -> None:
-    amap = analyze_audio(demo_bundle["song"])
-    ast = get_preset("kpop_hype_drop")
-    cidx = index_clips_folder(demo_bundle["clips_dir"])
-    tl = direct_variants(amap, ast, cidx, n_variants=1, target_duration=8.0)[0]
+def test_moments_never_span_a_cut_in_the_source(demo: SimpleNamespace, tmp_path: Path) -> None:
+    folder = tmp_path / "clips"
+    folder.mkdir()
+    (folder / "edited.mp4").symlink_to(demo.ref_path)
+    for m in index_clips_folder(folder).clips[0].moments:
+        for cut in (3.0, 5.0, 6.0, 6.5, 7.0):
+            assert not (m.start < cut - FRAME and m.end > cut + FRAME)
 
-    # Inject classic LLM hallucinations: out-of-bounds src_out & oversized transition
+
+def test_first_cut_reproduces_the_reference_cut_times(demo: SimpleNamespace) -> None:
+    ref = demo.ref.model_copy(update={"song_offset": 0.0})
+    tl = direct_variants(demo.song, ref, demo.clips, n_variants=1, target_duration=9.0)[0]
+    planned = [s.timeline_in for s in tl.segments]
+    for shot in ref.shots:
+        if shot.start < 8.5:
+            assert min(abs(shot.start - t) for t in planned) <= FRAME
+
+
+@pytest.mark.parametrize("offset", [None, 0.0])
+def test_every_variant_fills_the_song_without_gaps(demo: SimpleNamespace, offset: float | None) -> None:
+    ref = demo.ref.model_copy(update={"song_offset": offset})
+    variants = direct_variants(demo.song, ref, demo.clips)
+    assert len({v.variant_id for v in variants}) == 3
+    for tl in variants:
+        assert tl.segments[0].timeline_in == 0.0
+        assert tl.segments[-1].timeline_out == pytest.approx(demo.song.duration, abs=FRAME)
+        for a, b in zip(tl.segments, tl.segments[1:]):
+            assert a.timeline_out == b.timeline_in
+        assert not tl.validation_notes
+    lead = [{c.group: c.scene for c in v.casting} for v in variants[:2]]
+    assert lead[0] != lead[1], "the second cut must recast the roles"
+
+
+def test_one_short_clip_still_covers_the_song(demo: SimpleNamespace) -> None:
+    one = demo.clips.model_copy(deep=True)
+    one.clips = [c for c in one.clips if "city_pulse" in c.file_name]
+    for tl in direct_variants(demo.song, demo.ref, one):
+        assert tl.segments[-1].timeline_out == pytest.approx(demo.song.duration, abs=FRAME)
+
+
+def test_validator_repairs_source_ranges_but_not_music_positions(demo: SimpleNamespace) -> None:
+    tl = direct_variants(demo.song, get_preset("kpop_hype_drop"), demo.clips, n_variants=1, target_duration=8.0)[0]
+    before = [(s.timeline_in, s.timeline_out) for s in tl.segments]
     broken = tl.model_copy(deep=True)
-    broken.segments[0].src_out = 999.0
-    if len(broken.segments) > 1:
-        broken.segments[1].transition_in = "dissolve"
-        broken.segments[1].transition_dur = 50.0
-
-    repaired, report = validate_and_repair_timeline(broken, clip_index=cidx)
-    assert report.ok is True
-    assert len(report.repairs) >= 1
-    clip0 = next(c for c in cidx.clips if c.clip_id == repaired.segments[0].clip_id)
-    assert repaired.segments[0].src_out <= clip0.duration
+    broken.segments[1].src_out = 999.0
+    fixed, report = validate_and_repair_timeline(broken, demo.clips)
+    assert report.ok and report.repairs
+    length = next(c.duration for c in demo.clips.clips if c.clip_id == fixed.segments[1].clip_id)
+    assert fixed.segments[1].src_out <= length
+    assert [(s.timeline_in, s.timeline_out) for s in fixed.segments] == before
+    assert not validate_and_repair_timeline(broken, demo.clips, strict=True)[1].ok
 
 
-def test_full_pipeline_render_and_nle_exports(demo_bundle: dict[str, Path], tmp_path: Path) -> None:
-    amap = analyze_audio(demo_bundle["song"])
-    ast = analyze_reference_video(demo_bundle["ref"])
-    cidx = index_clips_folder(demo_bundle["clips_dir"])
-
-    variants = direct_variants(amap, ast, cidx, n_variants=3, project_name="QA Test MV", target_duration=8.0)
-    assert len(variants) == 3
-    # Verify anti-"Known Clip Trap": multiple unique clips used and distinct variant styles
-    assert len({v.director_style for v in variants}) == 3
-    assert len({s.clip_id for s in variants[0].segments}) >= 3
-
-    tl = variants[0]
+def test_render_keeps_cuts_on_the_planned_frame_and_exports_open(demo: SimpleNamespace, tmp_path: Path) -> None:
+    ref = demo.ref.model_copy(update={"song_offset": 0.0})
+    tl = direct_variants(demo.song, ref, demo.clips, n_variants=1, project_name="QA")[0]
     mp4 = tmp_path / "out.mp4"
     qa = render_timeline(tl, mp4, preview_mode=True)
-    assert qa.ok is True
-    assert qa.has_video and qa.has_audio
-    assert qa.duration_delta <= 0.6
+    assert qa.ok, qa.notes
 
-    otio_p = export_otio(tl, tmp_path / "out.otio")
-    fcp_p = export_fcpxml(tl, tmp_path / "out.fcpxml")
-    edl_p = export_edl(tl, tmp_path / "out.edl")
+    report = critique_rendered_mv(mp4, tl, demo.song, ref, tmp_path / "audit.jpg")
+    assert report.metrics["cuts_visible_ratio"] >= 0.6
+    assert report.metrics["cut_drift_frames_p90"] <= 1.0
+    assert (tmp_path / "audit.jpg").exists()
 
-    otio_doc = json.loads(otio_p.read_text(encoding="utf-8"))
-    assert otio_doc["OTIO_SCHEMA"] == "Timeline.1"
-    assert len(otio_doc["tracks"]["children"][0]["children"]) == len(tl.segments)
-
-    critic = critique_rendered_mv(
-        mp4_path=mp4,
-        timeline=tl,
-        audio_map=amap,
-        ref_ast=ast,
-        audit_sheet_out=tmp_path / "audit.jpg",
-        pass_threshold=70.0,
-    )
-    assert len(critic.axes) == 5
-    assert critic.total_score >= 70.0
-    assert critic.audit_sheet_path and Path(critic.audit_sheet_path).exists()
-
-    xml_root = ET.fromstring(fcp_p.read_bytes())
-    assert xml_root.tag == "fcpxml"
-    assert len(xml_root.findall(".//spine/asset-clip")) == len(tl.segments)
-
-    edl_text = edl_p.read_text(encoding="utf-8")
-    assert "FCM: NON-DROP FRAME" in edl_text
-    assert "FROM CLIP NAME:" in edl_text
+    otio = json.loads(export_otio(tl, tmp_path / "out.otio").read_text(encoding="utf-8"))
+    assert len(otio["tracks"]["children"][0]["children"]) == len(tl.segments)
+    spine = ET.fromstring(export_fcpxml(tl, tmp_path / "out.fcpxml").read_bytes()).find(".//spine")
+    assert spine is not None and len(spine) == len(tl.segments)
+    assert export_edl(tl, tmp_path / "out.edl").read_text(encoding="utf-8").count(" V     C ") == len(tl.segments)

@@ -1,185 +1,135 @@
-"""High-precision audio analyzer powered by librosa + scipy:
-- Trims/ignores leading silence when detecting musical drops (fixes false drop at track start)
-- Accurate BPM & beat-grid tracking via librosa percussive onset strength
-- True chorus/drop detection using sustained bass/percussive energy contrast + novelty
-- Musical section segmentation aligned cleanly to downbeats/beats
-"""
+"""Song analysis: beat grid, sections, vocal and energy curves, mood, and same-recording alignment."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
 import librosa
 import numpy as np
 from scipy.ndimage import uniform_filter1d
+from scipy.signal import fftconvolve
 
 from .lyrics import transcribe_song_lyrics
 from .media import extract_pcm_mono, probe_media
-from .models import AudioMap, AudioSection, LyricLine, SectionLabel
+from .models import AudioMap, AudioSection, LyricLine, SectionLabel, SongMood
 
 
-def _find_active_music_start(times: np.ndarray, rms: np.ndarray) -> float:
-    """Return timestamp where actual music starts (skipping leading silence/fade-in)."""
-    above = np.where(rms > 0.12)[0]
-    if above.size == 0:
-        return 0.0
-    return float(times[int(above[0])])
-
-
-def _detect_true_drops_and_sections(
+def _segment_song(
     times: np.ndarray,
-    rms_norm: np.ndarray,
-    perc_rms_norm: np.ndarray,
-    onset_env: np.ndarray,
-    beats: list[float],
+    level: np.ndarray,
+    chroma: np.ndarray,
+    timbre: np.ndarray,
     downbeats: list[float],
     duration: float,
 ) -> tuple[list[float], list[AudioSection]]:
-    def snap_beat(t: float, prefer_downbeat: bool = False) -> float:
-        pool = downbeats if (prefer_downbeat and downbeats) else beats
-        if not pool:
-            return round(max(0.0, min(t, duration)), 4)
-        return round(min(pool, key=lambda b: abs(b - t)), 4)
+    """Split the song where harmony, timbre and level change together, always on a bar line.
 
-    music_start = _find_active_music_start(times, rms_norm)
-    # Build 0.5s bins of combined energy (0.55 total RMS + 0.45 percussive/drum RMS)
-    n_bins = max(12, min(360, int(round(duration * 2.0))))
-    edges = np.linspace(0.0, duration, n_bins + 1)
-    bin_dt = duration / n_bins
-    comb = 0.55 * rms_norm + 0.45 * perc_rms_norm
+    Returns the energy lifts ("drops", strongest first in time order) and labelled sections.
+    """
+    bars = [0.0, *[d for d in downbeats if 0.5 < d < duration - 0.5], duration]
+    frame_of = np.searchsorted(times, bars)
+    n = min(len(times), chroma.shape[1], timbre.shape[1])
+    rows = []
+    for a, b in zip(frame_of[:-1], frame_of[1:]):
+        a, b = min(a, n - 1), max(min(b, n), min(a, n - 1) + 1)
+        rows.append(np.concatenate([chroma[:, a:b].mean(1), timbre[:, a:b].mean(1), [level[a:b].mean()]]))
+    feats = np.array(rows)
+    bar_level = feats[:, -1].copy()
+    feats = (feats - feats.mean(0)) / (feats.std(0) + 1e-6)
+    feats[:, :12] *= (1 / 12) ** 0.5
+    feats[:, 12:25] *= (1 / 13) ** 0.5
+    feats[:, 25] *= 1.4
 
-    bin_e = np.zeros(n_bins, dtype=np.float32)
-    bin_onset = np.zeros(n_bins, dtype=np.float32)
-    for i in range(n_bins):
-        mask = (times >= edges[i]) & (times < edges[i + 1])
-        if np.any(mask):
-            bin_e[i] = float(np.mean(comb[mask]))
-            bin_onset[i] = float(np.mean(onset_env[mask]))
-        elif i > 0:
-            bin_e[i] = bin_e[i - 1]
-
-    smooth_e = uniform_filter1d(bin_e, size=max(3, int(round(2.0 / bin_dt))))
-
-    # Score candidate drop timestamps strictly AFTER music has been playing >= max(6s, 18% of track)
-    # and BEFORE final 12% so a true late chorus (like Gangnam Style @ ~61-63s in a 72s cut!) is caught.
-    min_drop_t = max(music_start + 4.5, duration * 0.22)
-    max_drop_t = duration * 0.90 if duration >= 45.0 else duration * 0.78
-    win_pre = max(3, int(round(4.0 / bin_dt)))
-    win_post = max(3, int(round(5.0 / bin_dt)))
-
-    candidates: list[tuple[float, float]] = []
-    for i in range(win_pre, n_bins - 2):
-        t = float(edges[i])
-        if t < min_drop_t or t > max_drop_t:
-            continue
-        pre_e = float(np.mean(bin_e[max(0, i - win_pre) : i]))
-        post_hi = min(n_bins, i + win_post)
-        post_e = float(np.mean(bin_e[i:post_hi]))
-        post_onset = float(np.mean(bin_onset[i:post_hi]))
-        # Detect a short pre-drop breath/dip (classic EDM/K-pop "pause -> BOOM!" drop signature)
-        breath = float(np.min(bin_e[max(0, i - 3) : i + 1]))
-        dip_bonus = max(0.0, post_e - breath) * 0.65
-        rise = post_e - pre_e
-        score = (rise * 1.4 + dip_bonus + post_e * 0.55 + post_onset * 0.25)
-        if post_e >= 0.45 and (rise > 0.04 or dip_bonus > 0.14):
-            candidates.append((score, t))
-
-    drops: list[float] = []
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for _sc, t in candidates:
-            snapped = snap_beat(t, prefer_downbeat=True)
-            if all(abs(snapped - d) > max(10.0, duration * 0.22) for d in drops):
-                drops.append(snapped)
-            if len(drops) >= 2:
-                break
-        drops.sort()
-    else:
-        # Fallback: peak sustained energy window after 25% of track
-        lo_i = int(n_bins * 0.25)
-        hi_i = max(lo_i + 1, int(n_bins * 0.85))
-        peak_i = lo_i + int(np.argmax(smooth_e[lo_i:hi_i]))
-        # Back up slightly to the start of that high-energy plateau
-        start_i = peak_i
-        while start_i > lo_i and smooth_e[start_i - 1] > smooth_e[peak_i] * 0.82:
-            start_i -= 1
-        drops = [snap_beat(float(edges[start_i]), prefer_downbeat=True)]
-
-    # Pick the primary climax drop (highest sustained post-drop energy)
-    def post_energy(t_d: float) -> float:
-        m = (times >= t_d) & (times <= min(duration, t_d + 8.0))
-        return float(np.mean(comb[m])) if np.any(m) else 0.5
-
-    primary_drop = max(drops, key=post_energy)
-
-    def sec_stats(s: float, e: float) -> tuple[float, float]:
-        mask = (times >= s) & (times <= e)
-        if not np.any(mask):
-            return 0.4, 0.5
-        return round(float(np.mean(comb[mask])), 3), round(float(np.max(comb[mask])), 3)
-
-    boundaries: list[tuple[SectionLabel, float, float]] = []
-    if duration < 15.0:
-        t_drop = min(max(primary_drop, duration * 0.28), duration * 0.62)
-        t_outro = snap_beat(duration * 0.86)
-        boundaries = [
-            ("intro", 0.0, t_drop),
-            ("drop", t_drop, max(t_drop + 1.5, t_outro)),
-            ("outro", max(t_drop + 1.5, t_outro), duration),
-        ]
-    elif primary_drop >= duration * 0.68:
-        # Late-climax track (e.g., 72s cut of Gangnam Style where true chorus explodes around 60-63s!)
-        # Give a real Verse -> Pre-Chorus/Build -> Main Climax Drop arc instead of mislabeling the climax as outro!
-        intro_end = snap_beat(max(music_start + 2.0, min(6.5, duration * 0.10)), prefer_downbeat=True)
-        pre_chorus = snap_beat(max(intro_end + 8.0, primary_drop - min(18.0, duration * 0.25)), prefer_downbeat=True)
-        build_start = snap_beat(max(pre_chorus + 4.0, primary_drop - min(7.5, duration * 0.11)), prefer_downbeat=True)
-        outro_start = snap_beat(duration - min(3.5, duration * 0.05))
-        boundaries = [
-            ("intro", 0.0, intro_end),
-            ("verse", intro_end, pre_chorus),
-            ("bridge", pre_chorus, build_start),
-            ("build", build_start, primary_drop),
-            ("drop", primary_drop, max(primary_drop + 2.0, outro_start)),
-            ("outro", max(primary_drop + 2.0, outro_start), duration),
-        ]
-    else:
-        intro_end = snap_beat(max(music_start + 2.0, min(primary_drop * 0.35, 6.0)), prefer_downbeat=True)
-        build_start = snap_beat(max(intro_end + 2.0, primary_drop - min(6.5, primary_drop * 0.30)), prefer_downbeat=True)
-        drop_len = max(8.0, min(22.0, duration * 0.30))
-        drop_end = snap_beat(min(duration * 0.80, primary_drop + drop_len), prefer_downbeat=True)
-        bridge_end = snap_beat(min(duration * 0.92, drop_end + max(4.0, duration * 0.12)), prefer_downbeat=True)
-        boundaries = [
-            ("intro", 0.0, intro_end),
-            ("verse", intro_end, build_start),
-            ("build", build_start, primary_drop),
-            ("drop", primary_drop, drop_end),
-            ("bridge", drop_end, bridge_end),
-            ("outro", bridge_end, duration),
-        ]
+    k = int(np.clip(round(duration / 9.0), 1, max(1, len(rows) // 2)))
+    starts = sorted(set(librosa.segment.agglomerative(feats.T, k).tolist())) if k > 1 else [0]
+    # A section shorter than two bars is a fill, not a section.
+    kept = [0]
+    for s in starts[1:]:
+        if s - kept[-1] >= 2 and len(rows) - s >= 2:
+            kept.append(s)
+    spans = list(zip(kept, [*kept[1:], len(rows)]))
+    levels = [float(bar_level[a:b].mean()) for a, b in spans]
+    # Silence before the first note must not stretch the loudness scale.
+    audible = bar_level[bar_level > 0.12]
+    low, top = (float(np.percentile(audible, 10)), float(np.percentile(audible, 95))) if audible.size else (0.0, 1.0)
+    high = low + 0.60 * (top - low)
 
     sections: list[AudioSection] = []
-    for label, s, e in boundaries:
-        sc = round(max(0.0, min(s, duration)), 4)
-        ec = round(max(0.0, min(e, duration)), 4)
-        if ec - sc >= 0.45:
-            avg_e, peak_e = sec_stats(sc, ec)
-            sections.append(AudioSection(label=label, start=sc, end=ec, avg_energy=avg_e, peak_energy=peak_e))
+    lifts: list[tuple[float, float]] = []
+    for i, (a, b) in enumerate(spans):
+        rise = levels[i] - levels[i - 1] if i else 0.0
+        loud = levels[i] >= high and top - low > 0.05
+        label: SectionLabel
+        if i == 0 and len(spans) > 1:
+            label = "intro"
+        elif i == len(spans) - 1 and i > 1 and not loud:
+            label = "outro"
+        elif loud:
+            label = "drop" if rise > 0.08 else "chorus"
+        elif i + 1 < len(spans) and levels[i + 1] >= high:
+            label = "build"
+        elif any(s.label in ("drop", "chorus") for s in sections):
+            label = "bridge"
+        else:
+            label = "verse"
+        if loud and i > 0:
+            lifts.append((levels[i] + rise, bars[a]))
+        sections.append(
+            AudioSection(
+                label=label,
+                start=round(bars[a], 4),
+                end=round(bars[b], 4),
+                avg_energy=round(min(1.0, levels[i]), 3),
+                peak_energy=round(min(1.0, float(bar_level[a:b].max())), 3),
+            )
+        )
+    if not lifts:
+        i = int(np.argmax(bar_level[1:])) + 1 if len(bar_level) > 1 else 0
+        lifts = [(0.0, bars[i])]
+    strongest = sorted(lifts, reverse=True)[:3]
+    return sorted(round(t, 4) for _, t in strongest), sections
 
-    if not sections:
-        sections.append(AudioSection(label="drop", start=0.0, end=round(duration, 4), avg_energy=0.6, peak_energy=0.9))
-    else:
-        sections[0].start = 0.0
-        for i in range(len(sections) - 1):
-            sections[i + 1].start = sections[i].end
-        sections[-1].end = round(duration, 4)
 
-    return drops, sections
+def _track_beats(y: np.ndarray, duration: float) -> tuple[list[float], float]:
+    """Beat times and tempo.
+
+    Autocorrelation tempo is quantized to about 3 BPM, which drifts by more than a beat within a minute,
+    so the tempo is read from the phase of the onset signal over the whole song instead.
+    """
+    sr, hop = 22050, 128
+    onset = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    sharp = np.maximum(0.0, onset - uniform_filter1d(onset, size=173))
+    if float(sharp.sum()) < 1e-6:
+        return [round(float(t), 4) for t in np.arange(0.0, duration, 0.5)], 120.0
+    t = np.arange(len(sharp)) * hop / sr
+
+    def pulse(bpm: float) -> float:
+        return sum(w * abs(np.dot(sharp, np.exp(-2j * np.pi * h * bpm / 60.0 * t))) for h, w in ((1, 1.0), (2, 0.8), (4, 0.5)))
+
+    step = max(0.05, 6.0 / duration)
+    coarse = max(np.arange(75.0, 170.0, step), key=pulse)
+    bpm = float(max(np.arange(coarse - step, coarse + step, 0.01), key=pulse))
+
+    _, frames = librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=hop, bpm=bpm, tightness=400, trim=False)
+    tracked = librosa.frames_to_time(frames, sr=sr, hop_length=hop)
+    period = 60.0 / bpm
+    if len(tracked) < 8:
+        return [round(float(b), 4) for b in np.arange(0.0, duration, period)], round(bpm, 2)
+    # Local line fit removes frame jitter but still follows a band that speeds up or slows down.
+    index = np.concatenate([[0], np.cumsum(np.maximum(1, np.round(np.diff(tracked) / period)))])
+    beats: list[float] = []
+    for k in range(int(index[-1]) + 1):
+        near = np.argsort(np.abs(index - k))[:17]
+        slope, base = np.polyfit(index[near] - k, tracked[near], 1)
+        beats.append(float(base))
+    while beats[0] - period >= 0.0:
+        beats.insert(0, beats[0] - period)
+    while beats[-1] + period < duration - 0.05:
+        beats.append(beats[-1] + period)
+    return [round(b, 4) for b in beats if 0.0 <= b < duration - 0.04], round(bpm, 2)
 
 
-def analyze_audio(
-    audio_path: str | Path,
-    max_seconds: float | None = None,
-    transcribe_lyrics: bool = False,
-) -> AudioMap:
+def analyze_audio(audio_path: str | Path, max_seconds: float | None = None, transcribe_lyrics: bool = False) -> AudioMap:
     """Analyze song BPM, beat grid, downbeats, true drops, vocal activity curve, optional lyrics, and sections."""
     p = Path(audio_path).resolve()
     info = probe_media(p)
@@ -215,73 +165,28 @@ def analyze_audio(
     v_raw = np.mean(S_harm[vocal_band, :], axis=0)
     vocal_norm = np.clip(v_raw / (np.percentile(v_raw, 96) + 1e-9), 0.0, 1.0)
 
-    tempo_arr, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_env,
-        sr=sr,
-        hop_length=hop,
-        start_bpm=124.0,
-        tightness=100,
-    )
-    raw_bpm = float(np.atleast_1d(tempo_arr)[0]) if np.size(tempo_arr) else 120.0
-    if not np.isfinite(raw_bpm) or raw_bpm <= 1.0:
-        raw_bpm = 120.0
-    while raw_bpm < 78.0:
-        raw_bpm *= 2.0
-    while raw_bpm > 172.0:
-        raw_bpm /= 2.0
-    bpm = round(raw_bpm, 2)
-
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
-    beats = [round(float(t), 4) for t in beat_times if 0.0 <= float(t) < duration - 0.04]
-
+    beats, bpm = _track_beats(y, duration)
     beat_interval = 60.0 / bpm
-    if not beats:
-        beats = [round(float(t), 4) for t in np.arange(0.0, duration, beat_interval)]
-    else:
-        # Back-extrapolate phase-locked beats into quiet intro + forward-fill tail
-        prefix: list[float] = []
-        t_back = beats[0] - beat_interval
-        while t_back >= 0.05:
-            prefix.append(round(t_back, 4))
-            t_back -= beat_interval
-        if prefix:
-            beats = list(reversed(prefix)) + beats
-        while beats[-1] + beat_interval < duration - 0.05:
-            beats.append(round(beats[-1] + beat_interval, 4))
-    # Align bar downbeats to strongest 4-beat phase
-    best_bar_phase = 0
-    best_bar_score = -1.0
-    for phase in range(min(4, len(beats))):
-        idxs = [int(np.clip(round(b * sr / hop), 0, onset_norm.size - 1)) for b in beats[phase::4]]
-        sc = float(np.mean(onset_norm[idxs])) if idxs else 0.0
-        if sc > best_bar_score:
-            best_bar_score = sc
-            best_bar_phase = phase
-    downbeats = [b for idx, b in enumerate(beats) if (idx - best_bar_phase) % 4 == 0]
+    chroma = librosa.feature.chroma_stft(S=S_harm**2, sr=sr, n_fft=2048, hop_length=hop)
+    timbre = librosa.feature.mfcc(y=y, sr=sr, hop_length=hop, n_mfcc=13)
 
-    drops, sections = _detect_true_drops_and_sections(
-        times=times,
-        rms_norm=rms_norm,
-        perc_rms_norm=perc_rms_norm,
-        onset_env=onset_norm,
-        beats=beats,
-        downbeats=downbeats,
-        duration=duration,
-    )
+    # The bar starts on the beat where chords change and the low end hits.
+    at = np.clip(np.searchsorted(times, beats), 2, min(chroma.shape[1], onset_norm.size) - 3)
+    change = np.array([np.abs(chroma[:, i : i + 8].mean(1) - chroma[:, max(0, i - 8) : i].mean(1)).mean() for i in at])
+    accent = np.array([onset_norm[i - 2 : i + 3].max() for i in at])
+    weight = change / (change.mean() + 1e-9) + 0.6 * accent / (accent.mean() + 1e-9)
+    phase = int(np.argmax([weight[k::4].mean() if len(weight[k::4]) else 0.0 for k in range(4)]))
+    downbeats = beats[phase::4]
 
-    curve_n = min(140, max(16, int(round(duration * 2))))
+    comb = 0.55 * rms_norm + 0.45 * perc_rms_norm
+    drops, sections = _segment_song(times, comb, chroma, timbre, downbeats, duration)
+
+    curve_n = max(16, int(round(duration * 10)))
     curve_t = np.linspace(0.0, duration, curve_n)
-    comb_curve = 0.55 * rms_norm + 0.45 * perc_rms_norm
-    curve_v = np.interp(curve_t, times, comb_curve)
+    curve_v = np.interp(curve_t, times, uniform_filter1d(comb, size=9))
     vocal_v = np.interp(curve_t, times[: vocal_norm.size], vocal_norm)
 
-    lyrics: list[LyricLine] = []
-    if transcribe_lyrics:
-        lyrics = transcribe_song_lyrics(p, max_seconds=duration)
-        for ln in lyrics:
-            m = (times >= ln.start) & (times <= ln.end)
-            if np.any(m):
-                ln.energy = round(float(np.mean(comb_curve[m])), 3)
+    lyrics: list[LyricLine] = transcribe_song_lyrics(p, max_seconds=duration) if transcribe_lyrics else []
 
     return AudioMap(
         source_path=str(p),
@@ -297,4 +202,46 @@ def analyze_audio(
         vocal_curve=[round(float(x), 3) for x in vocal_v],
         lyrics=lyrics,
         sections=sections,
+        mood=_song_mood(chroma, onset_norm, comb, S_harm, freqs, bpm),
     )
+
+
+_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+
+
+def _song_mood(
+    chroma: np.ndarray, onset: np.ndarray, loudness: np.ndarray, harmonic: np.ndarray, freqs: np.ndarray, bpm: float
+) -> SongMood:
+    """Energy from pulse, tempo and sustained level; valence from key mode, tempo and brightness."""
+    profile = chroma.mean(axis=1)
+    major = max(float(np.corrcoef(np.roll(_MAJOR, k), profile)[0, 1]) for k in range(12))
+    minor = max(float(np.corrcoef(np.roll(_MINOR, k), profile)[0, 1]) for k in range(12))
+    mode = float(np.clip(0.5 + np.nan_to_num(major - minor) * 2.5, 0.0, 1.0))
+    tempo = float(np.clip((bpm - 70.0) / 80.0, 0.0, 1.0))
+    pulse = float(np.clip(np.mean(onset) * 2.5, 0.0, 1.0))
+    spectrum = harmonic.mean(axis=1)
+    bright = float(np.clip((float((spectrum * freqs).sum() / (spectrum.sum() + 1e-9)) - 800.0) / 2200.0, 0.0, 1.0))
+    energy = float(np.clip(0.35 * tempo + 0.35 * pulse + 0.30 * float(loudness.mean()), 0.0, 1.0))
+    valence = float(np.clip(0.50 * mode + 0.30 * tempo + 0.20 * bright, 0.0, 1.0))
+    tags = ["신나는" if energy >= 0.6 else ("잔잔한" if energy < 0.4 else "리듬감 있는"), "밝은" if valence >= 0.55 else ("어두운" if valence < 0.4 else "담담한")]
+    return SongMood(energy=round(energy, 3), valence=round(valence, 3), tags=tags)
+
+
+def find_song_offset(song: str | Path, other: str | Path) -> float | None:
+    """Return `t_other - t_song` when both files contain the same recording, else None."""
+    sr, hop = 11025, 128
+
+    def onsets(path: str | Path) -> np.ndarray:
+        y = np.frombuffer(extract_pcm_mono(path, sample_rate=sr, max_seconds=240.0), dtype=np.float32)
+        o = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+        return (o - o.mean()) / (o.std() + 1e-9)
+
+    a, b = onsets(song), onsets(other)
+    corr = fftconvolve(b, a[::-1], mode="full")
+    lags = np.arange(-len(a) + 1, len(b))
+    overlap = np.minimum(len(a), len(b) - lags) - np.maximum(0, -lags)
+    score = np.where(overlap >= 6.0 * sr / hop, corr / np.maximum(overlap, 1), 0.0)
+    best = int(np.argmax(score))
+    # Unrelated songs peak near 0.25; a re-encoded copy of the same recording stays above 0.9.
+    return round(float(lags[best]) * hop / sr, 4) if score[best] >= 0.6 else None

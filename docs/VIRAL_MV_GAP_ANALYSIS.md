@@ -16,10 +16,5 @@
 | 6 | **모션 벡터 매치컷 + 예능 자막 클러터 감점** — 직전 컷 움직임 방향을 다음 컷이 이어받음 + 지저분한 방송 자막 컷 회피 | 독립 샷 채점, 사이드바만 크롭 | `entry_flow_xy` / `exit_flow_xy` 방향 내적 연속성 보너스 + **하단 예능 자막/고밀도 텍스트 클러터 점수(`clutter_score`)**로 깨끗한 컷 우선 선택 |
 | 7 | **30초 디렉터 인터뷰 (암묵지 추출)** — 톤·후렴 대표 컷·원음 사용 의도를 짧게 끌어냄 | 사용자가 뭘 넣어야 할지 모름 | 스킬(`SKILL.md`) 4문항 디렉터 인터뷰 + 웹앱 3개 경량 칩(`톤` / `원음 살리기` / `후렴 고정 컷`) |
 
-## 2. 구현 모듈 매핑
-- `engine/src/mva/models.py`: `ToneMode`, `LoopMode`, `motion_beats`, `entry_flow_xy`, `exit_flow_xy`, `clutter_score`, `audio_hook_score`, `semantic_tags`, `punch_in_audio`, `hero_motif`
-- `engine/src/mva/indexer.py`: 15fps 모션-비트 + 2D 광학흐름(상관 변위) + 하단 자막 클러터 감지기 + 원음 훅(음성/웃음 피크) 감지기 + 자동 의미 태그
-- `engine/src/mva/director.py`: Phase-Lock 정렬, Chorus Hero Bank, 톤별 Kuleshov/아이러니 가사 매칭, 2비트 핑퐁 활성화, 원음 펀치인 선택, 플로우 매치컷 연속성
-- `engine/src/mva/renderer.py`: `ping_pong` / `forward_loop` 필터 + 원음 펀치인 + 음악 `-12dB` 덕킹 오디오 믹서
-- `engine/src/mva/critic.py`: v4 5축 검증(위상 락·클러터 회피·모티프·원음 펀치인·가사 싱크 반영)
-- `web/server.ts` + `web/public/*`: 톤/원음/후렴모티프 경량 디렉터 UX (Claude Sonnet 5.5)
+## 2. 이후 변경
+위 표의 "v4 구현 해법"은 당시 기록이다. 현재 엔진은 레퍼런스의 반복 장면마다 내 장면을 배정하는 방식으로 바뀌었다. 현재 구조는 [`ARCHITECTURE.md`](ARCHITECTURE.md)를 본다.

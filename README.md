@@ -33,12 +33,15 @@ music-video-anything/
 │   ├── pyproject.toml
 │   ├── src/mva/
 │   │   ├── models.py           # Pydantic v2 스키마 (AudioMap, EditAST, ClipIndex, TimelineIR)
-│   │   ├── audio.py            # BPM, 비트 그리드, 드롭, 에너지 곡선, 섹션 분할
-│   │   ├── reference.py        # 레퍼런스 영상 Edit AST 추출 + 편집 패턴 추론 + MV_DIRECTION.md
-│   │   ├── indexer.py          # vidx 패턴 클립 인덱서 (샷·선명도·움직임·얼굴·색감·4×4 컨택트시트)
-│   │   ├── director.py         # 스토리 아크 디렉터 (중복 방지, 에너지 매칭, 3종 디렉터 컷 변주)
-│   │   ├── validator.py        # 결정론적 타임라인 검증기 (환각 타임코드/범위초과/점프컷 차단)
-│   │   ├── renderer.py         # FFmpeg 멀티컷·전환·LUT/색보정·비트 줌·키네틱 타이틀 렌더러 + QA
+│   │   ├── audio.py            # 템포, 비트, 구간, 분위기, 같은 음원 판정
+│   │   ├── shots.py            # 컷 검출
+│   │   ├── vision.py           # 로컬 이미지·텍스트 임베딩, 얼굴 검출
+│   │   ├── reference.py        # 레퍼런스 샷, 반복 장면 그룹, 색 → MV_DIRECTION.md
+│   │   ├── indexer.py          # 내 클립을 원본 컷 단위 순간으로 분해, 장면 묶음
+│   │   ├── director.py         # 레퍼런스 장면에 내 장면 배정, 동작을 비트에 배치
+│   │   ├── validator.py        # 소스 구간 검증 (컷 시각은 고정)
+│   │   ├── renderer.py         # 프레임 단위 렌더, 레퍼런스 색 매칭, 자막
+│   │   ├── critic.py           # 완성 MP4 실측
 │   │   ├── exporters.py        # OpenTimelineIO (.otio) · FCPXML 1.9 · CMX 3600 EDL · preview.html
 │   │   ├── presets.py          # 사전 추출된 감독 문법 프리셋 (Hype, Cinema, Indie Film, Flash AMV 등)
 │   │   ├── demo.py             # 합성 테스트 클립·레퍼런스·비트 음원 생성기 (오프라인 즉시 체험)
@@ -81,12 +84,16 @@ uv run mva auto \
   --out ./workspace/out
 ```
 
+첫 실행은 영상 인식 모델(약 380MB)과 가사 모델(약 1.6GB)을 한 번 내려받습니다. 가사가 필요 없으면 `--no-lyrics`.
+
 출력물:
-- `MV_DIRECTION.md` — 레퍼런스 영상의 편집 문법(BPM, 컷 간격, 드롭 가속 비율, 전환/색감) 문서
-- `clip_index.json` + `contact_sheets/` — 토큰 절감용 샷 메타데이터 & 4×4 컨택트 시트
-- `cuts/cut_01_*.mp4`, `cut_02_*.mp4`, `cut_03_*.mp4` — 3가지 감독 스타일 완성 MV
-- `cuts/*.otio`, `cuts/*.fcpxml`, `cuts/*.edl` — Premiere Pro / DaVinci Resolve / Final Cut Pro용 편집 가능 타임라인
-- `preview.html` — 브라우저에서 3종 컷을 비교·검수하는 리포트
+- `cuts/cut_01_reference.mp4`: 레퍼런스의 순서·길이·색을 그대로 따른 컷
+- `cuts/cut_02_recast.mp4`: 같은 구성에 다른 배역
+- `cuts/cut_03_song.mp4`: 가사 구절과 박자 우선
+- `cuts/compare_ref_vs_remake.mp4`: 레퍼런스와 결과를 나란히 놓은 비교 영상
+- `cuts/*.otio`, `*.fcpxml`, `*.edl`: Premiere Pro, DaVinci Resolve, Final Cut Pro용 타임라인
+- `MV_DIRECTION.md`, `STORYBOARD.md`: 레퍼런스 샷 표와 컷별 배역표
+- `CRITIC_REPORT.md`: 완성 MP4를 다시 읽은 실측값(종합 점수 없음)
 
 ### 3. Claude Code / Cross-Agent 스킬 설치
 

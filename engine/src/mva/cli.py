@@ -1,24 +1,33 @@
-"""CLI entrypoint (`mva`) shared by Claude Code Agent Skill and '1-Cup MV' Web App."""
+"""`mva` command line, shared by the agent skill and the web app.
+
+`mva auto` prints the manifest to stdout and progress lines (`@@mva {json}`) to stderr.
+"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
 
-from .audio import analyze_audio
+from .audio import analyze_audio, find_song_offset
 from .critic import critique_rendered_mv, render_critic_markdown
 from .demo import generate_demo_assets
-from .director import DEFAULT_PROFILES, direct_single_variant, direct_variants, render_storyboard_markdown
+from .director import direct_variants, render_storyboard_markdown
 from .exporters import export_edl, export_fcpxml, export_otio, export_preview_html
 from .fetcher import fetch_audio_url, fetch_video_url, is_url
-from .indexer import index_clips_folder, render_clip_index_summary
-from .models import AspectRatio, AudioMap, ClipIndex, CriticReport, ReferenceEditAST, TimelineIR
+from .indexer import VIDEO_EXTS, index_clips_folder, render_clip_index_summary
+from .media import save_thumbs
+from .models import AudioMap, ClipIndex, CriticReport, ReferenceEditAST, RenderQAReport, TimelineIR
 from .presets import get_preset, list_presets
-from .reference import analyze_reference_video, render_direction_markdown, render_video_md_blueprint
+from .reference import analyze_reference_video, render_direction_markdown
 from .renderer import render_side_by_side_compare, render_timeline
 from .validator import validate_and_repair_timeline
+
+_MAX_REFERENCE_SECONDS = 240
+# Bump when analysis output changes, so an old out/ folder is not reused.
+_ANALYSIS_VERSION = "6"
 
 
 def _write_json(path: Path, data: object) -> None:
@@ -26,442 +35,422 @@ def _write_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _print_json(data: object) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _load(model, path: str | Path):
+    return model.model_validate_json(Path(path).read_text(encoding="utf-8"))
+
+
+_last_progress: tuple[str, int, str] | None = None
+
+
+def _progress(stage: str, pct: float, detail: str = "") -> None:
+    global _last_progress
+    current = (stage, round(pct), detail)
+    if current != _last_progress:
+        _last_progress = current
+        print("@@mva " + json.dumps({"stage": stage, "pct": current[1], "detail": detail}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+def _export_nle(tl: TimelineIR, out_dir: Path) -> dict[str, str]:
+    return {
+        "otio": str(export_otio(tl, out_dir / f"{tl.variant_id}.otio")),
+        "fcpxml": str(export_fcpxml(tl, out_dir / f"{tl.variant_id}.fcpxml")),
+        "edl": str(export_edl(tl, out_dir / f"{tl.variant_id}.edl")),
+    }
+
+
+def _direct(args: argparse.Namespace, song: AudioMap, ref: ReferenceEditAST, clips: ClipIndex) -> list[TimelineIR]:
+    return direct_variants(
+        song,
+        ref,
+        clips,
+        n_variants=args.variants,
+        project_name=args.title,
+        story_prompt=args.story,
+        aspect=args.aspect,
+        target_duration=args.duration,
+        seed=args.seed,
+        long_edge=args.long_edge,
+        tone=args.tone,
+        hero_clip=args.hero_clip,
+        keep_clip_audio=not args.no_clip_audio,
+        enable_micro_loops=not args.no_micro_loops,
+    )
+
+
 def _cmd_presets(_args: argparse.Namespace) -> int:
-    print(json.dumps(list_presets(), indent=2, ensure_ascii=False))
+    _print_json(list_presets())
     return 0
 
 
 def _cmd_demo_assets(args: argparse.Namespace) -> int:
-    res = generate_demo_assets(args.out, duration=args.duration)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(generate_demo_assets(args.out, duration=args.duration))
     return 0
 
 
 def _cmd_analyze_audio(args: argparse.Namespace) -> int:
     out = Path(args.out)
-    music_src = fetch_audio_url(args.music, out.parent / "_fetched", max_seconds=args.max_seconds) if is_url(args.music) else args.music
-    amap = analyze_audio(music_src, max_seconds=args.max_seconds, transcribe_lyrics=not args.no_lyrics)
-    _write_json(out, amap.model_dump())
-    print(json.dumps({"out": str(out), "bpm": amap.bpm, "duration": amap.duration, "drops": amap.drops, "lyric_lines": len(amap.lyrics), "sections": [s.label for s in amap.sections]}, ensure_ascii=False))
+    music = fetch_audio_url(args.music, out.parent / "_fetched", max_seconds=args.max_seconds) if is_url(args.music) else args.music
+    song = analyze_audio(music, max_seconds=args.max_seconds, transcribe_lyrics=not args.no_lyrics)
+    _write_json(out, song.model_dump())
+    _print_json({"out": str(out), "bpm": song.bpm, "duration": song.duration, "drops": song.drops, "lyric_lines": len(song.lyrics), "sections": [s.label for s in song.sections], "mood": song.mood.model_dump()})
     return 0
 
 
 def _cmd_analyze_ref(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
     if args.preset:
-        ast = get_preset(args.preset)
+        ref = get_preset(args.preset)
     elif args.video:
-        vid_src = fetch_video_url(args.video, out_dir / "_fetched", prefix="ref", start_sec=0, end_sec=min(90, int(args.max_seconds))) if is_url(args.video) else args.video
-        ast = analyze_reference_video(vid_src, max_seconds=args.max_seconds)
+        seconds = min(_MAX_REFERENCE_SECONDS, int(args.max_seconds))
+        video = fetch_video_url(args.video, out_dir / "_fetched", prefix="ref", start_sec=0, end_sec=seconds) if is_url(args.video) else args.video
+        ref = analyze_reference_video(video, max_seconds=args.max_seconds)
     else:
         raise SystemExit("Provide either --video <file|url> or --preset <id>.")
-
-    ast_path = out_dir / "reference_ast.json"
-    dir_path = out_dir / "MV_DIRECTION.md"
-    vmd_path = out_dir / "VIDEO.md"
-    _write_json(ast_path, ast.model_dump())
-    dir_path.write_text(render_direction_markdown(ast), encoding="utf-8")
-    vmd_path.write_text(render_video_md_blueprint(ast), encoding="utf-8")
-    print(json.dumps({"ast": str(ast_path), "direction_md": str(dir_path), "video_md": str(vmd_path), "shots": len(ast.shots), "cuts_per_min": ast.cuts_per_min, "look": ast.preferred_look}, ensure_ascii=False))
+    if args.music and ref.source_path:
+        ref.song_offset = find_song_offset(args.music, ref.source_path)
+    _write_json(out_dir / "reference_ast.json", ref.model_dump())
+    (out_dir / "MV_DIRECTION.md").write_text(render_direction_markdown(ref), encoding="utf-8")
+    _print_json({"ast": str(out_dir / "reference_ast.json"), "direction_md": str(out_dir / "MV_DIRECTION.md"), "shots": len(ref.shots), "groups": len(ref.groups), "cuts_per_min": ref.cuts_per_min, "look": ref.preferred_look, "song_offset": ref.song_offset})
     return 0
 
 
 def _cmd_index_clips(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sheets_dir = None if args.no_sheets else (out_dir / "contact_sheets")
-    idx = index_clips_folder(args.clips, sheets_dir=sheets_dir)
-    idx_path = out_dir / "clip_index.json"
-    sum_path = out_dir / "clip_index_summary.md"
-    _write_json(idx_path, idx.model_dump())
-    sum_path.write_text(render_clip_index_summary(idx), encoding="utf-8")
-    print(json.dumps({"index": str(idx_path), "summary_md": str(sum_path), "clip_count": idx.clip_count, "total_duration": idx.total_source_duration}, ensure_ascii=False))
+    index = index_clips_folder(args.clips, sheets_dir=None if args.no_sheets else out_dir / "contact_sheets")
+    _write_json(out_dir / "clip_index.json", index.model_dump())
+    (out_dir / "clip_index_summary.md").write_text(render_clip_index_summary(index), encoding="utf-8")
+    _print_json({"index": str(out_dir / "clip_index.json"), "summary_md": str(out_dir / "clip_index_summary.md"), "clip_count": index.clip_count, "total_duration": index.total_source_duration})
     return 0
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
-    amap = AudioMap.model_validate_json(Path(args.audio_map).read_text(encoding="utf-8"))
-    ref_ast = ReferenceEditAST.model_validate_json(Path(args.reference_ast).read_text(encoding="utf-8"))
-    cidx = ClipIndex.model_validate_json(Path(args.clip_index).read_text(encoding="utf-8"))
-
-    timelines = direct_variants(
-        audio_map=amap,
-        ref_ast=ref_ast,
-        clip_index=cidx,
-        n_variants=args.variants,
-        project_name=args.title,
-        story_prompt=args.story or "",
-        aspect=args.aspect,
-        target_duration=args.duration,
-        seed=args.seed,
-        long_edge=args.long_edge,
-        tone=args.tone,
-        hero_clip=args.hero_clip,
-        keep_clip_audio=not args.no_clip_audio,
-        enable_micro_loops=not args.no_micro_loops,
-    )
-
+    timelines = _direct(args, _load(AudioMap, args.audio_map), _load(ReferenceEditAST, args.reference_ast), _load(ClipIndex, args.clip_index))
     out_dir = Path(args.out)
-    cuts_dir = out_dir / "cuts"
-    cuts_dir.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
+    written = []
     for tl in timelines:
-        tp = cuts_dir / f"{tl.variant_id}.timeline.json"
-        _write_json(tp, tl.model_dump())
-        export_otio(tl, cuts_dir / f"{tl.variant_id}.otio")
-        export_fcpxml(tl, cuts_dir / f"{tl.variant_id}.fcpxml")
-        export_edl(tl, cuts_dir / f"{tl.variant_id}.edl")
-        written.append(str(tp))
-
-    sb_path = out_dir / "STORYBOARD.md"
-    sb_path.write_text(render_storyboard_markdown(timelines), encoding="utf-8")
-    print(json.dumps({"storyboard_md": str(sb_path), "timelines": written}, ensure_ascii=False))
+        path = out_dir / "cuts" / f"{tl.variant_id}.timeline.json"
+        _write_json(path, tl.model_dump())
+        _export_nle(tl, out_dir / "cuts")
+        written.append(str(path))
+    (out_dir / "STORYBOARD.md").write_text(render_storyboard_markdown(timelines), encoding="utf-8")
+    _print_json({"storyboard_md": str(out_dir / "STORYBOARD.md"), "timelines": written})
     return 0
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    tl = TimelineIR.model_validate_json(Path(args.timeline).read_text(encoding="utf-8"))
-    cidx = ClipIndex.model_validate_json(Path(args.clip_index).read_text(encoding="utf-8")) if args.clip_index else None
-    repaired, rep = validate_and_repair_timeline(tl, clip_index=cidx, strict=args.strict)
-    if args.in_place and rep.ok:
+    index = _load(ClipIndex, args.clip_index) if args.clip_index else None
+    repaired, report = validate_and_repair_timeline(_load(TimelineIR, args.timeline), clip_index=index, strict=args.strict)
+    if args.in_place and report.ok:
         _write_json(Path(args.timeline), repaired.model_dump())
-    print(json.dumps(rep.model_dump(), indent=2, ensure_ascii=False))
-    return 0 if rep.ok else 1
+    _print_json(report.model_dump())
+    return 0 if report.ok else 1
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
-    tl = TimelineIR.model_validate_json(Path(args.timeline).read_text(encoding="utf-8"))
-    qa = render_timeline(tl, output_path=args.out, preview_mode=args.preview, watermark_text=args.watermark)
-    print(json.dumps(qa.model_dump(), indent=2, ensure_ascii=False))
+    qa = render_timeline(_load(TimelineIR, args.timeline), args.out, preview_mode=args.preview, watermark_text=args.watermark)
+    _print_json(qa.model_dump())
     return 0 if qa.ok else 1
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    tl = TimelineIR.model_validate_json(Path(args.timeline).read_text(encoding="utf-8"))
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    otio_p = export_otio(tl, out_dir / f"{tl.variant_id}.otio")
-    fcp_p = export_fcpxml(tl, out_dir / f"{tl.variant_id}.fcpxml")
-    edl_p = export_edl(tl, out_dir / f"{tl.variant_id}.edl")
-    print(json.dumps({"otio": str(otio_p), "fcpxml": str(fcp_p), "edl": str(edl_p)}, ensure_ascii=False))
+    _print_json(_export_nle(_load(TimelineIR, args.timeline), Path(args.out)))
     return 0
 
+
 def _cmd_critique(args: argparse.Namespace) -> int:
-    tl = TimelineIR.model_validate_json(Path(args.timeline).read_text(encoding="utf-8"))
-    amap = AudioMap.model_validate_json(Path(args.audio_map).read_text(encoding="utf-8"))
-    ref_ast = ReferenceEditAST.model_validate_json(Path(args.reference_ast).read_text(encoding="utf-8"))
-    rep = critique_rendered_mv(
-        mp4_path=args.mp4,
-        timeline=tl,
-        audio_map=amap,
-        ref_ast=ref_ast,
-        audit_sheet_out=args.audit_sheet,
-        pass_threshold=args.min_score,
-    )
+    tl = _load(TimelineIR, args.timeline)
+    report = critique_rendered_mv(args.mp4, tl, _load(AudioMap, args.audio_map), _load(ReferenceEditAST, args.reference_ast), audit_sheet_out=args.audit_sheet)
     if args.report_md:
-        Path(args.report_md).write_text(render_critic_markdown({tl.variant_id: rep}), encoding="utf-8")
-    print(json.dumps(rep.model_dump(), indent=2, ensure_ascii=False))
-    return 0 if rep.ok else 1
+        Path(args.report_md).write_text(render_critic_markdown({tl.variant_id: report}), encoding="utf-8")
+    _print_json(report.model_dump())
+    return 0 if report.ok else 1
+
+
+def _fingerprint(*parts: object) -> str:
+    h = hashlib.sha256(_ANALYSIS_VERSION.encode())
+    for part in parts:
+        if isinstance(part, Path):
+            stat = part.stat()
+            part = (str(part), stat.st_size, stat.st_mtime_ns)
+        h.update(repr(part).encode())
+    return h.hexdigest()
+
+
+def _analyze_all(args: argparse.Namespace, out_dir: Path) -> tuple[AudioMap, ReferenceEditAST, ClipIndex]:
+    """Analyze the three inputs, reusing the last run's results for any input that has not changed (rerolls, unlocks)."""
+    fetched = out_dir / "_fetched"
+    stamp_path = out_dir / "_analysis.json"
+    stamps: dict[str, str] = json.loads(stamp_path.read_text(encoding="utf-8")) if stamp_path.exists() else {}
+
+    def cached(name: str, model, path: Path, stamp: str, build):
+        if stamps.get(name) == stamp and path.exists():
+            return _load(model, path)
+        value = build()
+        _write_json(path, value.model_dump())
+        stamps[name] = stamp
+        _write_json(stamp_path, stamps)
+        return value
+
+    _progress("listen", 2, "노래 듣는 중")
+    music = Path(fetch_audio_url(args.music, fetched, max_seconds=args.duration) if is_url(args.music) else args.music).resolve()
+    song = cached(
+        "song", AudioMap, out_dir / "audio_map.json", _fingerprint(music, args.duration, args.no_lyrics),
+        lambda: analyze_audio(music, max_seconds=args.duration, transcribe_lyrics=not args.no_lyrics),
+    )
+
+    _progress("watch", 18, "레퍼런스 보는 중")
+    if args.reference:
+        video = Path(
+            fetch_video_url(args.reference, fetched, prefix="ref", start_sec=0, end_sec=_MAX_REFERENCE_SECONDS) if is_url(args.reference) else args.reference
+        ).resolve()
+
+        def watch() -> ReferenceEditAST:
+            ref = analyze_reference_video(video, max_seconds=_MAX_REFERENCE_SECONDS)
+            if ref.audio:
+                ref.song_offset = find_song_offset(music, video)
+            return ref
+
+        ref = cached("reference", ReferenceEditAST, out_dir / "reference_ast.json", _fingerprint(video, music), watch)
+    else:
+        ref = get_preset(args.preset)
+        _write_json(out_dir / "reference_ast.json", ref.model_dump())
+        stamps.pop("reference", None)
+
+    root = Path(args.clips).resolve()
+    files = sorted(p for p in root.iterdir() if p.suffix.lower() in VIDEO_EXTS) if root.is_dir() else []
+    clips = cached(
+        "clips", ClipIndex, out_dir / "clip_index.json", _fingerprint(root, *files),
+        lambda: index_clips_folder(root, out_dir / "contact_sheets", on_clip=lambda i, n, name: _progress("index", 32 + 20 * (i - 1) / n, f"{i}/{n} {name}")),
+    )
+    return song, ref, clips
+
+
+def _manifest(
+    args: argparse.Namespace,
+    out_dir: Path,
+    song: AudioMap,
+    ref: ReferenceEditAST,
+    clips: ClipIndex,
+    timelines: list[TimelineIR],
+    rendered: dict[str, Path],
+    qa: dict[str, RenderQAReport],
+    critic: dict[str, CriticReport],
+    nle: dict[str, dict[str, str]],
+    compare: Path | None,
+) -> dict[str, object]:
+    def rel(p: Path | None) -> str | None:
+        return str(p.relative_to(out_dir)) if p and p.exists() else None
+
+    thumbs = out_dir / "thumbs"
+    ref_thumbs: list[str | None] = []
+    if ref.source_path and ref.shots:
+        ref_thumbs = [rel(p) for p in save_thumbs(ref.source_path, [(s.start + s.end) / 2 for s in ref.shots], thumbs, "ref")]
+    face_of: dict[str, str | None] = {}
+    for g in ref.groups:
+        lead = max((s for s in ref.shots if s.group == g.id and not s.is_black), key=lambda s: s.duration)
+        face_of[g.id] = ref_thumbs[lead.shot_index]
+
+    cuts = []
+    for tl in timelines:
+        mp4 = rendered.get(tl.variant_id)
+        shots: list[str | None] = [None] * len(tl.segments)
+        if mp4:
+            shots = [rel(p) for p in save_thumbs(mp4, [(s.timeline_in + s.timeline_out) / 2 for s in tl.segments], thumbs, tl.variant_id)]
+        segments = [{**s.model_dump(exclude={"source_palette", "target_palette"}), "thumb": t} for s, t in zip(tl.segments, shots)]
+        casting = []
+        for c in tl.casting:
+            mine = [s for s in segments if s["ref_group"] == c.group and s["clip_id"] == c.clip_id and not s["blackout"]]
+            casting.append({**c.model_dump(), "thumb": max(mine, key=lambda s: s["duration"])["thumb"], "ref_thumb": face_of.get(c.group) if tl.director_style == "reference" else None})
+        report = critic.get(tl.variant_id)
+        cuts.append(
+            {
+                "variant_id": tl.variant_id,
+                "variant_title": tl.variant_title,
+                "variant_tagline": tl.variant_tagline,
+                "director_style": tl.director_style,
+                "look": tl.look,
+                "aspect": tl.aspect,
+                "duration": tl.target_duration,
+                "segment_count": len(tl.segments),
+                "bpm": tl.bpm,
+                "timeline_json": str(out_dir / "cuts" / f"{tl.variant_id}.timeline.json"),
+                "mp4": str(mp4) if mp4 else None,
+                **nle[tl.variant_id],
+                "qa": qa[tl.variant_id].model_dump() if tl.variant_id in qa else None,
+                "critic": report.model_dump() if report else None,
+                "casting": casting,
+                "segments": segments,
+            }
+        )
+    return {
+        "ok": all(q.ok for q in qa.values()),
+        "title": args.title,
+        "tone": args.tone,
+        "aspect": timelines[0].aspect,
+        "out_dir": str(out_dir),
+        "audio": song.model_dump(include={"bpm", "duration", "drops", "sections", "energy_times", "energy_curve", "vocal_curve", "lyrics", "mood"}),
+        "reference": {
+            **ref.model_dump(include={"source_name", "source_path", "is_preset", "duration", "bpm", "cuts_per_min", "song_offset"}),
+            "look": ref.preferred_look,
+            "groups": [{**g.model_dump(), "thumb": face_of[g.id]} for g in ref.groups],
+            "shots": [{"shot_index": s.shot_index, "start": s.start, "end": s.end, "group": s.group, "thumb": ref_thumbs[s.shot_index]} for s in ref.shots],
+        },
+        "clip_count": clips.clip_count,
+        "compare_mp4": str(compare) if compare else None,
+        "cuts": cuts,
+    }
 
 
 def _cmd_auto(args: argparse.Namespace) -> int:
-    """Full end-to-end deterministic pipeline: audio -> ref -> index -> 3 cuts -> render -> NLE exports -> preview.html."""
     out_dir = Path(args.out).resolve()
     cuts_dir = out_dir / "cuts"
-    fetched_dir = out_dir / "_fetched"
     cuts_dir.mkdir(parents=True, exist_ok=True)
+    song, ref, clips = _analyze_all(args, out_dir)
+    (out_dir / "MV_DIRECTION.md").write_text(render_direction_markdown(ref), encoding="utf-8")
+    (out_dir / "clip_index_summary.md").write_text(render_clip_index_summary(clips), encoding="utf-8")
 
-    music_src = fetch_audio_url(args.music, fetched_dir, max_seconds=args.duration) if is_url(args.music) else args.music
-    amap = analyze_audio(music_src, max_seconds=args.duration, transcribe_lyrics=not args.no_lyrics)
-    _write_json(out_dir / "audio_map.json", amap.model_dump())
-
-    if args.reference:
-        ref_src = (
-            fetch_video_url(args.reference, fetched_dir, prefix="ref", start_sec=0, end_sec=90)
-            if is_url(args.reference)
-            else args.reference
-        )
-        ref_ast = analyze_reference_video(ref_src)
-    else:
-        ref_ast = get_preset(args.preset or "kpop_hype_drop")
-    _write_json(out_dir / "reference_ast.json", ref_ast.model_dump())
-    (out_dir / "MV_DIRECTION.md").write_text(render_direction_markdown(ref_ast), encoding="utf-8")
-    (out_dir / "VIDEO.md").write_text(render_video_md_blueprint(ref_ast), encoding="utf-8")
-    cidx = index_clips_folder(args.clips, sheets_dir=out_dir / "contact_sheets")
-    _write_json(out_dir / "clip_index.json", cidx.model_dump())
-    (out_dir / "clip_index_summary.md").write_text(render_clip_index_summary(cidx), encoding="utf-8")
-    timelines = direct_variants(
-        audio_map=amap,
-        ref_ast=ref_ast,
-        clip_index=cidx,
-        n_variants=args.variants,
-        project_name=args.title,
-        story_prompt=args.story or "",
-        aspect=args.aspect,
-        target_duration=args.duration,
-        seed=args.seed,
-        long_edge=args.long_edge,
-        tone=args.tone,
-        hero_clip=args.hero_clip,
-        keep_clip_audio=not args.no_clip_audio,
-        enable_micro_loops=not args.no_micro_loops,
-    )
+    _progress("cast", 53, "장면 고르는 중")
+    timelines = _direct(args, song, ref, clips)
     (out_dir / "STORYBOARD.md").write_text(render_storyboard_markdown(timelines), encoding="utf-8")
 
-    rendered_map: dict[str, Path] = {}
-    qa_results = []
-    critic_reports: dict[str, CriticReport] = {}
-    manifest_cuts = []
-    final_timelines: list[TimelineIR] = []
-
-    for v_idx, tl in enumerate(timelines):
-        profile = DEFAULT_PROFILES[v_idx]
-        mp4_p = cuts_dir / f"{tl.variant_id}.mp4"
-        audit_p = cuts_dir / f"{tl.variant_id}_audit_sheet.jpg"
-        qa = None
-        critic_rep: CriticReport | None = None
-        curr_tl = tl
-
-        max_attempts = 1 if (args.skip_render or args.no_critique) else 2
-        action_boost = 1.0
-        drop_boost = 1.0
-
-        for attempt in range(max_attempts):
-            if attempt > 0:
-                # Feedback-guided automatic re-directing when critic flagged low sync/motion
-                curr_tl = direct_single_variant(
-                    audio_map=amap,
-                    ref_ast=ref_ast,
-                    clip_index=cidx,
-                    profile=profile,
-                    project_name=args.title,
-                    story_prompt=args.story or "",
-                    aspect=args.aspect,
-                    target_duration=args.duration,
-                    seed=args.seed + attempt * 29,
-                    long_edge=args.long_edge,
-                    tone=args.tone,
-                    hero_clip=args.hero_clip,
-                    keep_clip_audio=not args.no_clip_audio,
-                    enable_micro_loops=not args.no_micro_loops,
-                    strict_action_boost=action_boost,
-                    drop_pace_boost=drop_boost,
-                )
-            if not args.skip_render:
-                qa = render_timeline(curr_tl, mp4_p, preview_mode=args.preview, watermark_text=args.watermark)
-                rendered_map[curr_tl.variant_id] = mp4_p
-                if not args.no_critique:
-                    critic_rep = critique_rendered_mv(
-                        mp4_path=mp4_p,
-                        timeline=curr_tl,
-                        audio_map=amap,
-                        ref_ast=ref_ast,
-                        audit_sheet_out=audit_p,
-                        pass_threshold=args.min_score,
-                    )
-                    if critic_rep.ok or attempt == max_attempts - 1:
-                        break
-                    action_boost = 2.0
-                    drop_boost = 1.5
-
-        final_timelines.append(curr_tl)
-        tl_path = cuts_dir / f"{curr_tl.variant_id}.timeline.json"
-        _write_json(tl_path, curr_tl.model_dump())
-        otio_p = export_otio(curr_tl, cuts_dir / f"{curr_tl.variant_id}.otio")
-        fcp_p = export_fcpxml(curr_tl, cuts_dir / f"{curr_tl.variant_id}.fcpxml")
-        edl_p = export_edl(curr_tl, cuts_dir / f"{curr_tl.variant_id}.edl")
-        if qa is not None:
-            qa_results.append(qa.model_dump())
-        if critic_rep is not None:
-            critic_reports[curr_tl.variant_id] = critic_rep
-
-        manifest_cuts.append(
-            {
-                "variant_id": curr_tl.variant_id,
-                "variant_title": curr_tl.variant_title,
-                "variant_tagline": curr_tl.variant_tagline,
-                "director_style": curr_tl.director_style,
-                "look": curr_tl.look,
-                "aspect": curr_tl.aspect,
-                "duration": curr_tl.target_duration,
-                "segment_count": len(curr_tl.segments),
-                "bpm": curr_tl.bpm,
-                "timeline_json": str(tl_path),
-                "mp4": str(mp4_p) if not args.skip_render else None,
-                "otio": str(otio_p),
-                "fcpxml": str(fcp_p),
-                "edl": str(edl_p),
-                "qa_ok": qa.ok if qa else None,
-                "critic_score": critic_rep.total_score if critic_rep else None,
-                "critic_grade": critic_rep.grade if critic_rep else None,
-                "critic_ok": critic_rep.ok if critic_rep else None,
-                "audit_sheet": critic_rep.audit_sheet_path if critic_rep else None,
-                "segments": [s.model_dump() for s in curr_tl.segments],
-            }
+    rendered: dict[str, Path] = {}
+    qa: dict[str, RenderQAReport] = {}
+    critic: dict[str, CriticReport] = {}
+    nle: dict[str, dict[str, str]] = {}
+    share = 34.0 / len(timelines)
+    for i, tl in enumerate(timelines):
+        _write_json(cuts_dir / f"{tl.variant_id}.timeline.json", tl.model_dump())
+        nle[tl.variant_id] = _export_nle(tl, cuts_dir)
+        if args.skip_render:
+            continue
+        label = f"{i + 1}/{len(timelines)} {tl.variant_title}"
+        mp4 = cuts_dir / f"{tl.variant_id}.mp4"
+        qa[tl.variant_id] = render_timeline(
+            tl, mp4, preview_mode=args.preview, watermark_text=args.watermark,
+            on_progress=lambda f, base=56 + share * i, text=label: _progress("render", base + share * f, text),
         )
+        rendered[tl.variant_id] = mp4
 
-    (out_dir / "STORYBOARD.md").write_text(render_storyboard_markdown(final_timelines), encoding="utf-8")
-    critic_md_path = out_dir / "CRITIC_REPORT.md"
-    if critic_reports:
-        critic_md_path.write_text(render_critic_markdown(critic_reports), encoding="utf-8")
-    compare_mp4: Path | None = None
-    if not args.skip_render and ref_ast.source_path and Path(ref_ast.source_path).exists() and final_timelines:
-        first_mp4 = rendered_map.get(final_timelines[0].variant_id)
-        if first_mp4 and first_mp4.exists():
-            try:
-                compare_mp4 = render_side_by_side_compare(
-                    ref_ast.source_path,
-                    first_mp4,
-                    cuts_dir / "compare_ref_vs_remake.mp4",
-                    max_seconds=min(45.0, amap.duration),
-                )
-            except Exception:
-                compare_mp4 = None
-    preview_html = export_preview_html(final_timelines, amap, ref_ast, rendered_map, out_dir / "preview.html")
-    manifest = {
-        "ok": all(q["ok"] for q in qa_results) if qa_results else True,
-        "critic_all_passed": all(r.ok for r in critic_reports.values()) if critic_reports else None,
-        "video_md": str(out_dir / "VIDEO.md"),
-        "compare_mp4": str(compare_mp4) if compare_mp4 else None,
-        "out_dir": str(out_dir),
-        "audio": {
-            "bpm": amap.bpm,
-            "duration": amap.duration,
-            "drops": amap.drops,
-            "sections": [s.model_dump() for s in amap.sections],
-            "energy_curve": amap.energy_curve,
-        },
-        "reference": {
-            "source_name": ref_ast.source_name,
-            "cuts_per_min": ref_ast.cuts_per_min,
-            "drop_acceleration_ratio": ref_ast.drop_acceleration_ratio,
-            "look": ref_ast.preferred_look,
-            "patterns": [p.model_dump() for p in ref_ast.patterns],
-        },
-        "clip_count": cidx.clip_count,
-        "preview_html": str(preview_html),
-        "direction_md": str(out_dir / "MV_DIRECTION.md"),
-        "storyboard_md": str(out_dir / "STORYBOARD.md"),
-        "critic_md": str(critic_md_path) if critic_reports else None,
-        "cuts": manifest_cuts,
-        "qa": qa_results,
-        "critic": {k: v.model_dump() for k, v in critic_reports.items()},
-    }
+    compare: Path | None = None
+    if rendered:
+        for i, tl in enumerate(timelines):
+            _progress("check", 91 + 2 * i, tl.variant_title)
+            critic[tl.variant_id] = critique_rendered_mv(rendered[tl.variant_id], tl, song, ref, cuts_dir / f"{tl.variant_id}_audit_sheet.jpg")
+        (out_dir / "CRITIC_REPORT.md").write_text(render_critic_markdown(critic), encoding="utf-8")
+        if ref.source_path and not args.preview:
+            first = timelines[0]
+            compare = render_side_by_side_compare(ref.source_path, first, rendered[first.variant_id], cuts_dir / "compare_ref_vs_remake.mp4", ref.song_offset or 0.0)
+    export_preview_html(timelines, song, ref, rendered, out_dir / "preview.html")
+    manifest = _manifest(args, out_dir, song, ref, clips, timelines, rendered, qa, critic, nle, compare)
     _write_json(out_dir / "manifest.json", manifest)
-    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+    _progress("done", 100)
+    _print_json(manifest)
     return 0 if manifest["ok"] else 1
 
+
+def _add_directing_options(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("-o", "--out", required=True)
+    sp.add_argument("--variants", type=int, choices=[1, 2, 3], default=3)
+    sp.add_argument("--title", default="", help="Title shown over the opening; empty for none")
+    sp.add_argument("--story", default="", help="One line about the mood or story; steers shot choice where there are no lyrics")
+    sp.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default=None, help="Default: same as the reference")
+    sp.add_argument("--duration", type=float, default=None, help="Use only the first N seconds of the song")
+    sp.add_argument("--seed", type=int, default=42, help="Change to reroll casting and shot choice")
+    sp.add_argument("--long-edge", type=int, default=1280)
+    sp.add_argument("--tone", choices=["auto", "cinematic", "ironic_meme", "dance_hype"], default="auto", help="auto follows the reference, or the song when there is none")
+    sp.add_argument("--hero-clip", default=None, help="Clip ID or file name part that should play the chorus role")
+    sp.add_argument("--no-clip-audio", action="store_true", help="Never let a source clip's own voice in (ironic_meme tone)")
+    sp.add_argument("--no-micro-loops", action="store_true", help="No bounce loops (dance_hype tone)")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="mva", description="music-video-anything deterministic MV editing engine")
+    p = argparse.ArgumentParser(prog="mva", description="Re-edit existing footage into a music video that follows a reference")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("presets", help="List built-in director-grammar presets")
+    sp = sub.add_parser("presets", help="List built-in pace and colour presets")
     sp.set_defaults(func=_cmd_presets)
 
-    sp = sub.add_parser("demo-assets", help="Generate offline synthetic clips, song, and reference video")
-    sp.add_argument("out", help="Output folder")
+    sp = sub.add_parser("demo-assets", help="Generate synthetic clips, song, and reference for offline testing")
+    sp.add_argument("out")
     sp.add_argument("--duration", type=float, default=16.0)
     sp.set_defaults(func=_cmd_demo_assets)
 
-    sp = sub.add_parser("analyze-audio", help="Analyze song BPM, beat grid, drops, and sections")
+    sp = sub.add_parser("analyze-audio", help="Beats, sections, energy, mood, lyrics")
     sp.add_argument("music")
     sp.add_argument("-o", "--out", default="audio_map.json")
     sp.add_argument("--max-seconds", type=float, default=None)
     sp.add_argument("--no-lyrics", action="store_true")
     sp.set_defaults(func=_cmd_analyze_audio)
 
-    sp = sub.add_parser("analyze-ref", help="Extract Edit AST & MV_DIRECTION.md from a reference video or preset")
+    sp = sub.add_parser("analyze-ref", help="Shots, recurring scenes, mood, and colour of a reference video")
     sp.add_argument("--video", default=None)
     sp.add_argument("--preset", default=None)
+    sp.add_argument("--music", default=None, help="Song file; detects whether the reference uses the same recording")
     sp.add_argument("-o", "--out", default=".")
-    sp.add_argument("--max-seconds", type=float, default=90.0)
+    sp.add_argument("--max-seconds", type=float, default=_MAX_REFERENCE_SECONDS)
     sp.set_defaults(func=_cmd_analyze_ref)
 
-    sp = sub.add_parser("index-clips", help="Index existing footage folder + generate 4x4 contact sheets")
+    sp = sub.add_parser("index-clips", help="Index a footage folder and write contact sheets")
     sp.add_argument("clips")
     sp.add_argument("-o", "--out", default=".")
     sp.add_argument("--no-sheets", action="store_true")
     sp.set_defaults(func=_cmd_index_clips)
 
-    sp = sub.add_parser("plan", help="Direct 1..3 beat-locked TimelineIR variants + NLE timelines")
+    sp = sub.add_parser("plan", help="Plan 1 to 3 cuts from existing analysis files")
     sp.add_argument("--audio-map", required=True)
     sp.add_argument("--reference-ast", required=True)
     sp.add_argument("--clip-index", required=True)
-    sp.add_argument("-o", "--out", default=".")
-    sp.add_argument("--variants", type=int, default=3)
-    sp.add_argument("--title", default="My Music Video")
-    sp.add_argument("--story", default="")
-    sp.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default=None)
-    sp.add_argument("--duration", type=float, default=None)
-    sp.add_argument("--seed", type=int, default=42)
-    sp.add_argument("--long-edge", type=int, default=1280)
-    sp.add_argument("--tone", choices=["cinematic", "ironic_meme", "dance_hype"], default="cinematic")
-    sp.add_argument("--hero-clip", default=None, help="Clip ID or filename substring to anchor every Chorus/Drop")
-    sp.add_argument("--no-clip-audio", action="store_true", help="Disable pre-drop diegetic audio punch-ins")
-    sp.add_argument("--no-micro-loops", action="store_true", help="Disable 2-beat ping-pong bounce loops")
+    _add_directing_options(sp)
     sp.set_defaults(func=_cmd_plan)
 
-    sp = sub.add_parser("validate", help="Validate and optionally repair a TimelineIR JSON")
+    sp = sub.add_parser("validate", help="Validate and optionally repair a timeline JSON")
     sp.add_argument("timeline")
     sp.add_argument("--clip-index", default=None)
     sp.add_argument("--strict", action="store_true")
     sp.add_argument("--in-place", action="store_true")
     sp.set_defaults(func=_cmd_validate)
 
-    sp = sub.add_parser("render", help="Render a validated TimelineIR JSON to MP4 + QA check")
+    sp = sub.add_parser("render", help="Render a timeline JSON to MP4")
     sp.add_argument("timeline")
     sp.add_argument("-o", "--out", required=True)
     sp.add_argument("--preview", action="store_true")
     sp.add_argument("--watermark", default=None)
     sp.set_defaults(func=_cmd_render)
 
-    sp = sub.add_parser("export", help="Export TimelineIR to .otio, .fcpxml, and .edl")
+    sp = sub.add_parser("export", help="Export a timeline JSON to .otio, .fcpxml, and .edl")
     sp.add_argument("timeline")
     sp.add_argument("-o", "--out", default=".")
     sp.set_defaults(func=_cmd_export)
 
-    sp = sub.add_parser("critique", help="Run strict 5-axis 100pt verification on a rendered MP4")
+    sp = sub.add_parser("critique", help="Measure a rendered MP4 against its plan, song, and reference")
     sp.add_argument("mp4")
     sp.add_argument("--timeline", required=True)
     sp.add_argument("--audio-map", required=True)
     sp.add_argument("--reference-ast", required=True)
     sp.add_argument("--audit-sheet", default=None)
     sp.add_argument("--report-md", default=None)
-    sp.add_argument("--min-score", type=float, default=80.0)
     sp.set_defaults(func=_cmd_critique)
 
-    sp = sub.add_parser("auto", help="Run full end-to-end MV editing pipeline")
+    sp = sub.add_parser("auto", help="Full pipeline: analyze, cast, render, check, export")
     sp.add_argument("--clips", required=True)
-    sp.add_argument("--music", required=True)
-    sp.add_argument("--reference", default=None)
-    sp.add_argument("--preset", default="kpop_hype_drop")
-    sp.add_argument("-o", "--out", required=True)
-    sp.add_argument("--variants", type=int, default=3)
-    sp.add_argument("--title", default="My Music Video")
-    sp.add_argument("--story", default="")
-    sp.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default=None)
-    sp.add_argument("--duration", type=float, default=None)
-    sp.add_argument("--seed", type=int, default=42)
-    sp.add_argument("--long-edge", type=int, default=1280)
-    sp.add_argument("--preview", action="store_true")
+    sp.add_argument("--music", required=True, help="File or URL")
+    sp.add_argument("--reference", default=None, help="File or URL")
+    sp.add_argument("--preset", default="kpop_hype_drop", help="Used only without --reference")
+    _add_directing_options(sp)
+    sp.add_argument("--preview", action="store_true", help="Fast low-resolution render")
     sp.add_argument("--watermark", default=None)
     sp.add_argument("--skip-render", action="store_true")
-    sp.add_argument("--no-critique", action="store_true")
     sp.add_argument("--no-lyrics", action="store_true")
-    sp.add_argument("--min-score", type=float, default=80.0)
-    sp.add_argument("--tone", choices=["cinematic", "ironic_meme", "dance_hype"], default="cinematic")
-    sp.add_argument("--hero-clip", default=None, help="Clip ID or filename substring to anchor every Chorus/Drop")
-    sp.add_argument("--no-clip-audio", action="store_true", help="Disable pre-drop diegetic audio punch-ins")
-    sp.add_argument("--no-micro-loops", action="store_true", help="Disable 2-beat ping-pong bounce loops")
     sp.set_defaults(func=_cmd_auto)
-
     return p
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     sys.exit(args.func(args))
 
 

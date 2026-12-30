@@ -29,6 +29,14 @@ def export_otio(timeline: TimelineIR, out_path: str | Path) -> Path:
     fps = timeline.fps
     video_children = []
     for seg in timeline.segments:
+        source_range = {
+            "OTIO_SCHEMA": "TimeRange.1",
+            "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(seg.src_in * fps, 2)},
+            "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(seg.duration * fps, 2)},
+        }
+        if seg.blackout:
+            video_children.append({"OTIO_SCHEMA": "Gap.1", "name": "black", "source_range": source_range})
+            continue
         video_children.append(
             {
                 "OTIO_SCHEMA": "Clip.2",
@@ -37,16 +45,15 @@ def export_otio(timeline: TimelineIR, out_path: str | Path) -> Path:
                     "mva": {
                         "section": seg.section,
                         "transition_in": seg.transition_in,
-                        "motion": seg.motion,
-                        "look": seg.look,
+                        "loop_mode": seg.loop_mode,
+                        "ref_group": seg.ref_group,
                         "story_note": seg.story_note,
                     }
                 },
-                "source_range": {
-                    "OTIO_SCHEMA": "TimeRange.1",
-                    "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(seg.src_in * fps, 2)},
-                    "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(seg.duration * fps, 2)},
-                },
+                "source_range": source_range,
+                "effects": [{"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "speed", "effect_name": "LinearTimeWarp", "time_scalar": seg.speed}]
+                if seg.speed != 1.0
+                else [],
                 "media_reference": {
                     "OTIO_SCHEMA": "ExternalReference.1",
                     "target_url": Path(seg.source_path).resolve().as_uri(),
@@ -59,7 +66,7 @@ def export_otio(timeline: TimelineIR, out_path: str | Path) -> Path:
         "name": Path(timeline.music_path).name,
         "source_range": {
             "OTIO_SCHEMA": "TimeRange.1",
-            "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(timeline.music_offset * fps, 2)},
+            "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": 0.0},
             "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(timeline.target_duration * fps, 2)},
         },
         "media_reference": {
@@ -147,15 +154,18 @@ def export_fcpxml(timeline: TimelineIR, out_path: str | Path) -> Path:
     spine = SubElement(seq, "spine")
 
     for seg in timeline.segments:
-        clip_el = SubElement(
-            spine,
-            "asset-clip",
-            name=f"{seg.clip_id}_{seg.section}",
-            ref=asset_ids[seg.source_path],
-            offset=rt(seg.timeline_in),
-            start=rt(seg.src_in),
-            duration=rt(seg.duration),
-        )
+        if seg.blackout:
+            clip_el = SubElement(spine, "gap", name="black", offset=rt(seg.timeline_in), start=rt(seg.src_in), duration=rt(seg.duration))
+        else:
+            clip_el = SubElement(
+                spine,
+                "asset-clip",
+                name=f"{seg.clip_id}_{seg.section}",
+                ref=asset_ids[seg.source_path],
+                offset=rt(seg.timeline_in),
+                start=rt(seg.src_in),
+                duration=rt(seg.duration),
+            )
         if seg.index == 0:
             # Attach master music track on lane -1 anchored to opening clip
             SubElement(
@@ -165,7 +175,7 @@ def export_fcpxml(timeline: TimelineIR, out_path: str | Path) -> Path:
                 name=Path(timeline.music_path).name,
                 ref=music_rid,
                 offset=rt(seg.src_in),
-                start=rt(timeline.music_offset),
+                start="0s",
                 duration=rt(timeline.target_duration),
             )
 
@@ -185,14 +195,17 @@ def export_edl(timeline: TimelineIR, out_path: str | Path) -> Path:
         "",
     ]
     for i, seg in enumerate(timeline.segments, start=1):
-        reel = seg.clip_id.upper()[:8].ljust(8)
+        reel = "BL      " if seg.blackout else seg.clip_id.upper()[:8].ljust(8)
         s_in = _seconds_to_smpte(seg.src_in, fps_int)
-        s_out = _seconds_to_smpte(seg.src_out, fps_int)
+        s_out = _seconds_to_smpte(seg.src_in + seg.duration, fps_int)
         r_in = _seconds_to_smpte(seg.timeline_in, fps_int)
         r_out = _seconds_to_smpte(seg.timeline_out, fps_int)
         lines.append(f"{i:03d}  {reel} V     C        {s_in} {s_out} {r_in} {r_out}")
-        lines.append(f"* FROM CLIP NAME: {seg.source_name}")
-        lines.append(f"* COMMENT: section={seg.section} trans={seg.transition_in} motion={seg.motion} | {seg.story_note}")
+        if seg.speed != 1.0:
+            lines.append(f"M2   {reel} {seg.speed * fps_int:05.1f}                {s_in}")
+        if not seg.blackout:
+            lines.append(f"* FROM CLIP NAME: {seg.source_name}")
+        lines.append(f"* COMMENT: section={seg.section} trans={seg.transition_in} loop={seg.loop_mode} | {seg.story_note}")
         lines.append("")
 
     p = Path(out_path)

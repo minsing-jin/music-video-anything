@@ -1,16 +1,19 @@
 [project]
 name = "mva-engine"
 version = "0.1.0"
-description = "Deterministic AI Music Video Editing Engine — reverse-engineer reference edits, index existing footage at low token cost, direct beat-locked story cuts, render with FFmpeg, and export OTIO/FCPXML/EDL."
+description = "Re-edits existing footage into a music video that follows a reference video's scenes, rhythm, and color. Renders with FFmpeg and exports OTIO/FCPXML/EDL."
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "faster-whisper>=1.1.0",
+    "huggingface-hub>=0.23.0",
     "librosa>=0.10.2",
     "numpy>=1.26.0",
+    "onnxruntime>=1.17.0",
     "pillow>=10.0.0",
     "pydantic>=2.7.0",
     "scipy>=1.13.0",
+    "tokenizers>=0.15.0",
     "yt-dlp>=2025.1.1",
 ]
 
