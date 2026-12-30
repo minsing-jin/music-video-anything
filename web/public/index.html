@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>1-Cup MV</title>
-  <meta name="theme-color" content="#09090b">
+  <meta name="theme-color" content="#0f0f10">
+  <link rel="icon" href="data:,">
   <link rel="preconnect" href="https://cdn.jsdelivr.net">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
   <link rel="stylesheet" href="/styles.css">
@@ -12,141 +13,235 @@
 <body>
   <header class="topbar">
     <a class="wordmark" href="/" id="wordmark">1-Cup MV</a>
-    <button type="button" class="link" id="demo-btn">샘플로 바로 해보기</button>
+    <button type="button" class="text-btn" id="header-action" hidden></button>
   </header>
 
   <main>
-    <div class="banner" id="banner" role="alert" hidden>
-      <span id="banner-text"></span>
-      <button type="button" class="banner-close" id="banner-close" aria-label="닫기">×</button>
-    </div>
-
-    <!-- 1. Composer -->
-    <section class="view composer" id="view-composer">
+    <!-- Composer -->
+    <section class="composer" id="view-composer" aria-label="새 뮤직비디오" hidden>
       <form id="form" novalidate>
-        <div class="field">
-          <div class="label"><span class="num">1</span>내 영상 클립</div>
-          <div class="drop drop-lg" id="drop-clips" role="button" tabindex="0" aria-label="영상 클립 선택">
-            <div class="drop-main">영상을 끌어다 놓거나 눌러서 선택</div>
-            <div class="drop-sub">여러 개 가능</div>
-          </div>
-          <input type="file" id="input-clips" accept="video/*" multiple hidden>
-          <div class="filebox" id="clips-box" hidden>
-            <div class="filebox-head">
-              <span id="clips-count"></span>
-              <span class="filebox-actions">
-                <button type="button" class="link" id="clips-add">추가</button>
-                <button type="button" class="link" id="clips-clear">지우기</button>
-              </span>
+        <div class="col-ref">
+          <div class="source source-ref" id="ref">
+            <h1 class="h-ref" id="ref-title">레퍼런스 영상</h1>
+            <div class="source-empty">
+              <button type="button" class="drop drop-ref" aria-describedby="ref-title">
+                <strong>따라 만들 뮤직비디오</strong>
+                <span>영상 파일을 끌어다 놓거나 눌러서 선택</span>
+              </button>
+              <input type="url" class="field link-input" inputmode="url" autocomplete="off" spellcheck="false" placeholder="또는 유튜브 링크 붙여넣기" aria-label="레퍼런스 유튜브 링크">
+              <p class="field-error" role="alert" hidden></p>
             </div>
-            <ul class="files" id="clips-list"></ul>
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="label"><span class="num">2</span>노래</div>
-          <div class="drop drop-row" id="drop-music" role="button" tabindex="0" aria-label="노래 선택">
-            <span class="drop-main" id="music-text">MP3 · WAV를 끌어다 놓거나 눌러서 선택</span>
-            <button type="button" class="link" id="music-clear" hidden>지우기</button>
-          </div>
-          <input type="file" id="input-music" accept="audio/*,.mp3,.wav,.m4a,.flac" hidden>
-        </div>
-
-        <div class="field">
-          <div class="label"><span class="num">3</span>스타일</div>
-          <div class="chips" id="chips" role="radiogroup" aria-label="스타일">
-            <span class="chips-loading">불러오는 중…</span>
-          </div>
-          <input type="file" id="input-ref" accept="video/*" hidden>
-        </div>
-
-        <div class="field tone-field">
-          <span class="tone-label" id="tone-label">분위기</span>
-          <div class="seg" id="tone" role="radiogroup" aria-labelledby="tone-label">
-            <button type="button" role="radio" aria-checked="true" data-v="cinematic" class="on">멋있게</button>
-            <button type="button" role="radio" aria-checked="false" data-v="ironic_meme">웃기게 · 밈</button>
-            <button type="button" role="radio" aria-checked="false" data-v="dance_hype">댄스 루프</button>
-          </div>
-        </div>
-
-        <details class="more">
-          <summary>세부 설정</summary>
-          <div class="more-body">
-            <div class="row">
-              <span class="row-label">화면 비율</span>
-              <div class="seg" id="aspect" role="radiogroup" aria-label="화면 비율">
-                <button type="button" role="radio" aria-checked="true" data-v="16:9" class="on">16:9</button>
-                <button type="button" role="radio" aria-checked="false" data-v="9:16">9:16</button>
-                <button type="button" role="radio" aria-checked="false" data-v="1:1">1:1</button>
+            <div class="source-filled" hidden>
+              <div class="source-preview"></div>
+              <div class="source-meta">
+                <span class="source-name"></span>
+                <button type="button" class="text-btn source-clear" aria-label="레퍼런스 빼기">빼기</button>
               </div>
             </div>
-            <label class="row">
-              <span class="row-label">제목</span>
-              <input type="text" id="title" placeholder="My MV" maxlength="80" autocomplete="off">
-            </label>
-            <label class="row">
-              <span class="row-label">한 줄 분위기</span>
-              <input type="text" id="story" placeholder="예: 노을 지는 퇴근길, 밤이 되며 터지는 리듬" maxlength="200" autocomplete="off">
-            </label>
-            <label class="row check">
-              <input type="checkbox" id="keep-audio" checked>
-              <span>드롭 직전 원본 목소리 살리기</span>
-            </label>
-            <label class="row check">
-              <input type="checkbox" id="micro-loops" checked>
-              <span>후렴 2비트 바운스 루프</span>
-            </label>
+            <input type="file" class="source-file" accept="video/*,.mkv,.avi" hidden>
           </div>
-        </details>
 
-        <button type="submit" class="cta" id="submit">뮤직비디오 만들기</button>
+          <div class="fallback" id="fallback">
+            <p class="fallback-label">레퍼런스가 없으면</p>
+            <div class="fallback-fields">
+              <label>
+                <span>편집 스타일</span>
+                <select class="field" name="preset" id="preset"><option value="">기본</option></select>
+              </label>
+              <label>
+                <span>분위기</span>
+                <select class="field" name="tone">
+                  <option value="auto">노래에 맞춰 자동</option>
+                  <option value="cinematic">멋있게</option>
+                  <option value="ironic_meme">웃기게 · 밈</option>
+                  <option value="dance_hype">댄스 루프</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="col-side">
+          <div class="block" id="clips-block">
+            <div class="block-head">
+              <h2>내 클립</h2>
+              <span class="count" id="clip-count"></span>
+            </div>
+            <button type="button" class="drop" id="clips-drop">
+              <strong>내 영상 선택</strong>
+              <span>여러 개를 한 번에</span>
+            </button>
+            <ul class="clips" id="clips" hidden>
+              <li class="clip-add-cell"><button type="button" class="clip-add" id="clip-add">클립 추가</button></li>
+            </ul>
+            <p class="clip-hint" id="clip-hint" hidden>후렴에 나올 클립이 있으면 눌러서 고르세요</p>
+            <input type="file" id="clips-file" accept="video/*,.mkv,.avi" multiple hidden>
+          </div>
+
+          <div class="block source" id="music">
+            <div class="block-head"><h2 id="music-title">노래</h2></div>
+            <div class="source-empty">
+              <button type="button" class="drop drop-row" aria-describedby="music-title">
+                <strong>노래 파일 선택</strong>
+                <span>MP3 · WAV · M4A</span>
+              </button>
+              <input type="url" class="field link-input" inputmode="url" autocomplete="off" spellcheck="false" placeholder="또는 유튜브 링크 붙여넣기" aria-label="노래 유튜브 링크">
+              <p class="field-error" role="alert" hidden></p>
+            </div>
+            <div class="source-filled" hidden>
+              <div class="source-preview"></div>
+              <div class="source-meta">
+                <span class="source-name"></span>
+                <button type="button" class="text-btn source-clear" aria-label="노래 빼기">빼기</button>
+              </div>
+            </div>
+            <input type="file" class="source-file" accept="audio/*,.mp3,.wav,.m4a,.flac,.aac,.ogg" hidden>
+          </div>
+
+          <div class="block options">
+            <fieldset class="seg">
+              <legend>길이</legend>
+              <div class="seg-row">
+                <label><input type="radio" name="duration" value="30"><span>30초</span></label>
+                <label><input type="radio" name="duration" value="60" checked><span>1분</span></label>
+                <label><input type="radio" name="duration" value=""><span>전체</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="seg">
+              <legend>화면 비율</legend>
+              <div class="seg-row">
+                <label><input type="radio" name="aspect" value="16:9" checked><span>16:9</span></label>
+                <label><input type="radio" name="aspect" value="9:16"><span>9:16</span></label>
+                <label><input type="radio" name="aspect" value="1:1"><span>1:1</span></label>
+              </div>
+            </fieldset>
+          </div>
+
+          <details class="more">
+            <summary>세부 설정</summary>
+            <div class="more-body">
+              <label class="stack">
+                <span>제목</span>
+                <input type="text" class="field" name="title" maxlength="80" autocomplete="off">
+              </label>
+              <label class="stack">
+                <span>한 줄 이야기</span>
+                <input type="text" class="field" name="story" maxlength="200" autocomplete="off" placeholder="예: 퇴근길이 밤의 무대로">
+              </label>
+              <label class="check">
+                <input type="checkbox" name="keepClipAudio" checked>
+                <span>원본 목소리 살리기</span>
+              </label>
+              <label class="check">
+                <input type="checkbox" name="microLoops" checked>
+                <span>후렴 반복 루프</span>
+              </label>
+            </div>
+          </details>
+
+          <p class="field-error" id="form-error" role="alert" hidden></p>
+          <button type="submit" class="btn primary submit">뮤직비디오 만들기</button>
+        </div>
       </form>
     </section>
 
-    <!-- 2. Progress -->
-    <section class="view progress" id="view-progress" hidden>
-      <div class="pulse" aria-hidden="true"><i></i><i></i><i></i></div>
-      <div class="progress-stage" id="progress-stage" aria-live="polite">준비 중</div>
-      <div class="bar" aria-hidden="true"><span></span></div>
+    <!-- Progress -->
+    <section class="progress" id="view-progress" hidden>
+      <h1 id="progress-title" tabindex="-1">만드는 중</h1>
+      <div class="pct" id="progress-pct"></div>
+      <div class="bar" id="progress-bar" role="progressbar" aria-label="진행률" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+      <ol class="steps" id="steps"></ol>
+      <p class="progress-foot">
+        <span id="progress-elapsed"></span>
+        <span id="progress-note" aria-live="polite"></span>
+      </p>
     </section>
 
-    <!-- 3. Result -->
-    <section class="view result" id="view-result" hidden>
-      <div class="tabs" id="tabs" role="tablist"></div>
-      <div class="stage" id="stage">
-        <video id="player" controls playsinline preload="auto"></video>
+    <!-- Result -->
+    <section class="result" id="view-result" hidden>
+      <div class="result-head">
+        <h1 id="result-title" tabindex="-1"></h1>
+        <p class="result-meta" id="result-meta"></p>
       </div>
-      <div class="timeline" id="timeline" aria-hidden="true"></div>
-      <div class="meta" id="meta"></div>
+      <div class="result-bar">
+        <fieldset class="cuts">
+          <legend class="sr-only">컷 선택</legend>
+          <div class="cuts-row" id="cuts"></div>
+        </fieldset>
+        <label class="check compare-toggle" id="compare-toggle" hidden>
+          <input type="checkbox" id="compare">
+          <span>레퍼런스와 비교</span>
+        </label>
+      </div>
+
+      <div class="stage" id="stage">
+        <figure class="frame frame-ref" id="frame-ref" hidden>
+          <video id="ref-player" muted playsinline preload="auto" tabindex="-1"></video>
+          <figcaption>레퍼런스</figcaption>
+        </figure>
+        <figure class="frame">
+          <video id="player" controls playsinline preload="auto"></video>
+          <figcaption id="player-caption" hidden>내 컷</figcaption>
+        </figure>
+      </div>
+
+      <div class="readout">
+        <span class="readout-time" id="readout-time"></span>
+        <span class="readout-section" id="readout-section"></span>
+        <span class="readout-lyric" id="readout-lyric"></span>
+      </div>
+      <div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="타임라인" aria-valuemin="0">
+        <div class="tl-curve">
+          <svg id="tl-energy" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path></path></svg>
+          <div id="tl-sections" aria-hidden="true"></div>
+        </div>
+        <div class="tl-segments" id="tl-segments" aria-hidden="true"></div>
+        <i class="tl-head" id="tl-head" aria-hidden="true"></i>
+      </div>
 
       <div class="actions">
-        <div class="actions-left">
-          <button type="button" class="btn" id="reroll">다시 뽑기</button>
-          <button type="button" class="link" id="restart">← 새로 만들기</button>
-        </div>
-        <div class="actions-right">
-          <button type="button" class="btn primary" id="unlock-open" hidden>저장하기 · ₩3,900</button>
-          <details class="menu" id="menu" hidden>
-            <summary>편집 파일</summary>
-            <div class="menu-pop" id="menu-pop"></div>
-          </details>
-          <a class="btn primary" id="save" href="#" hidden>MP4 저장</a>
-        </div>
+        <a class="btn primary" id="save" hidden>MP4 저장</a>
+        <button type="button" class="btn primary" id="unlock-open" hidden>1080p 저장 · ₩3,900</button>
+        <button type="button" class="btn" id="reroll">다시 뽑기</button>
+        <details class="menu" id="menu" hidden>
+          <summary class="text-btn">편집 파일</summary>
+          <div class="menu-pop" id="menu-pop"></div>
+        </details>
+      </div>
+
+      <div class="casting" id="casting" hidden>
+        <h2>배역</h2>
+        <ul id="casting-list"></ul>
+      </div>
+    </section>
+
+    <!-- Error -->
+    <section class="failure" id="view-error" hidden>
+      <h1 id="error-title" tabindex="-1"></h1>
+      <details class="log" id="error-details">
+        <summary>엔진 로그</summary>
+        <pre id="error-log" tabindex="0"></pre>
+      </details>
+      <div class="actions">
+        <button type="button" class="btn primary" id="retry">다시 시도</button>
+        <button type="button" class="btn" id="previous">이전 결과 보기</button>
+        <button type="button" class="text-btn" id="back">입력 화면으로</button>
       </div>
     </section>
   </main>
 
-  <dialog id="unlock-dialog">
+  <dialog id="unlock-dialog" aria-labelledby="unlock-title">
     <form method="dialog" class="unlock">
-      <div class="unlock-title">고화질로 저장하기</div>
-      <div class="unlock-sub">워터마크 없는 1080p MP4 + 편집 파일</div>
+      <h2 id="unlock-title">고화질로 저장</h2>
+      <p>워터마크 없는 1080p MP4와 편집 파일</p>
       <button type="button" class="pay" data-provider="toss_kr">
         <span>토스로 결제</span><b>₩3,900</b>
       </button>
       <button type="button" class="pay" data-provider="paddle_global">
-        <span>해외 카드 · Global</span><b>$4.99</b>
+        <span>해외 카드</span><b>$4.99</b>
       </button>
-      <button type="submit" class="link unlock-cancel">닫기</button>
+      <p class="field-error" id="unlock-error" role="alert" hidden></p>
+      <button type="submit" class="text-btn">닫기</button>
     </form>
   </dialog>
 

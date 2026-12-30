@@ -7,83 +7,59 @@ const PRESET_TITLES = {
   amv_flash_velocity: "AMV 플래시",
   retro_nostalgia_tape: "레트로 테이프",
 };
-const CUT_LABELS = ["컷 1 · 레퍼런스", "컷 2 · 시네마", "컷 3 · 하이프"];
-const SECTION_COLORS = {
-  intro: "var(--sec-intro)",
-  verse: "var(--sec-verse)",
-  build: "var(--sec-build)",
-  drop: "var(--sec-drop)",
-  bridge: "var(--sec-bridge)",
-  outro: "var(--sec-outro)",
+const STAGES = [
+  ["listen", "노래 분석"],
+  ["watch", "레퍼런스 분석"],
+  ["index", "내 클립 분석"],
+  ["cast", "장면 배치"],
+  ["render", "렌더"],
+  ["check", "검수"],
+];
+const SECTION_LABELS = {
+  intro: "인트로",
+  verse: "벌스",
+  build: "빌드업",
+  chorus: "후렴",
+  drop: "드롭",
+  bridge: "브리지",
+  outro: "아웃트로",
 };
+// First match wins; the raw log stays available under the message.
+const ERROR_MESSAGES = [
+  [/yt-dlp|youtube|Unsupported URL|Video unavailable/i, "유튜브 링크에서 영상을 가져오지 못했어요."],
+  [/No space left/i, "저장 공간이 부족해요."],
+  [/no (usable )?(video )?clips|clips? folder|No videos/i, "쓸 수 있는 클립이 없어요. 다른 영상을 넣어 주세요."],
+  [/Invalid data found|moov atom|could not decode|ffprobe|ffmpeg/i, "영상이나 노래 파일을 읽지 못했어요. 다른 파일로 시도해 주세요."],
+  [/unrecognized arguments|invalid choice|ModuleNotFoundError|ImportError|command not found|ENOENT|Failed to spawn/i, "편집 엔진을 실행하지 못했어요."],
+];
 const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg)$/i;
-const TONE_LABELS = { cinematic: "멋있게", ironic_meme: "웃기게 · 밈", dance_hype: "댄스 루프" };
+const YOUTUBE_HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"];
 
-const state = {
-  clips: [],
-  music: null,
-  reference: null,
-  preset: null,
-  aspect: "16:9",
-  tone: "cinematic",
-  heroClip: null, // File marked ★ 후렴
-  presets: [],
-  job: null, // latest job from server
-  doneJob: null, // latest job with a manifest
-  cutIndex: 0,
-  busyLabel: null, // overrides stage text for reroll / unlock
-};
-
-let pollTimer = null;
-let pollBusy = false;
-let pollFails = 0;
-
-const views = {
-  composer: $("view-composer"),
-  progress: $("view-progress"),
-  result: $("view-result"),
-};
+const form = $("form");
 
 /* ---------- helpers ---------- */
 
-function show(name) {
-  for (const [key, el] of Object.entries(views)) el.hidden = key !== name;
-  window.scrollTo({ top: 0 });
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-function showError(message) {
-  $("banner-text").textContent = message;
-  $("banner").hidden = false;
+function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-function clearError() {
-  $("banner").hidden = true;
+/** Clip names as the user knows them: no extension, no upload order prefix. */
+function clipLabel(name) {
+  return String(name ?? "").replace(/\.[^.]+$/, "").replace(/^\d{2}_/, "");
 }
 
-function fileSize(bytes) {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}GB`;
-  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)}MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))}KB`;
-}
-
-function fileKey(f) {
-  return `${f.name}|${f.size}|${f.lastModified}`;
-}
-
-function isVideo(f) {
-  return f.type.startsWith("video/") || VIDEO_EXT.test(f.name);
-}
-
-function isAudio(f) {
-  return f.type.startsWith("audio/") || AUDIO_EXT.test(f.name);
-}
-
-function errorText(payload, fallback) {
-  const raw = payload && typeof payload.error === "string" ? payload.error : "";
-  const text = raw.trim();
-  if (!text) return fallback;
-  return text.length > 300 ? `…${text.slice(-300)}` : text;
+function setError(node, message) {
+  node.textContent = message ?? "";
+  node.hidden = !message;
 }
 
 async function api(path, options) {
@@ -91,681 +67,901 @@ async function api(path, options) {
   try {
     res = await fetch(path, options);
   } catch {
-    throw new Error("서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.");
+    throw new Error("서버에 연결할 수 없어요.");
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(errorText(data, "요청에 실패했어요."));
+  if (!res.ok) {
+    throw Object.assign(new Error(data?.error || "요청에 실패했어요."), { status: res.status, log: data?.log });
+  }
   return data;
 }
 
 function postJson(path, body) {
-  return api(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-/* ---------- clips ---------- */
-
-function addClips(files) {
-  const known = new Set(state.clips.map(fileKey));
-  let skipped = 0;
-  for (const f of files) {
-    if (!isVideo(f)) {
-      skipped += 1;
-      continue;
-    }
-    if (known.has(fileKey(f))) continue;
-    known.add(fileKey(f));
-    state.clips.push(f);
+/** Normalizes a pasted link; null unless it is an https YouTube URL. */
+function parseYoutube(text) {
+  let url;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text.replace(/^http:/i, "https:") : `https://${text}`);
+  } catch {
+    return null;
   }
-  if (skipped) showError("영상 파일만 추가할 수 있어요.");
-  else clearError();
-  renderClips();
-}
-
-function renderClips() {
-  if (state.heroClip && !state.clips.includes(state.heroClip)) state.heroClip = null;
-  const has = state.clips.length > 0;
-  $("drop-clips").hidden = has;
-  $("clips-box").hidden = !has;
-  $("drop-clips").classList.remove("attention");
-  if (!has) return;
-
-  $("clips-count").textContent = `클립 ${state.clips.length}개`;
-  const list = $("clips-list");
-  list.replaceChildren(
-    ...state.clips.map((file, i) => {
-      const li = document.createElement("li");
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = file.name;
-      const right = document.createElement("span");
-      right.className = "right";
-      const size = document.createElement("span");
-      size.className = "size";
-      size.textContent = fileSize(file.size);
-      const x = document.createElement("button");
-      x.type = "button";
-      x.className = "x";
-      x.setAttribute("aria-label", `${file.name} 삭제`);
-      x.textContent = "×";
-      x.addEventListener("click", () => {
-        state.clips.splice(i, 1);
-        renderClips();
-      });
-      if (state.clips.length >= 2) {
-        const picked = state.heroClip === file;
-        const star = document.createElement("button");
-        star.type = "button";
-        star.className = "star";
-        star.setAttribute("aria-pressed", String(picked));
-        star.setAttribute("aria-label", `${file.name} 후렴 대표 컷`);
-        star.textContent = picked ? "★ 후렴" : "☆ 후렴";
-        star.addEventListener("click", () => {
-          state.heroClip = picked ? null : file;
-          renderClips();
-        });
-        right.append(star, size, x);
-      } else {
-        right.append(size, x);
-      }
-      li.append(name, right);
-      return li;
-    }),
-  );
-}
-
-/* ---------- music ---------- */
-
-function setMusic(file) {
-  state.music = file;
-  const row = $("drop-music");
-  row.classList.toggle("has-file", Boolean(file));
-  row.classList.remove("attention");
-  $("music-text").textContent = file ? file.name : "MP3 · WAV를 끌어다 놓거나 눌러서 선택";
-  $("music-clear").hidden = !file;
+  if (!YOUTUBE_HOSTS.includes(url.hostname) || url.port || url.username || url.pathname === "/") return null;
+  const id =
+    url.hostname === "youtu.be"
+      ? url.pathname.slice(1)
+      : (url.searchParams.get("v") ?? url.pathname.match(/^\/(?:shorts|embed|live)\/([^/]+)/)?.[1]);
+  return { href: url.href, id: /^[\w-]{11}$/.test(id ?? "") ? id : null };
 }
 
 /* ---------- drag & drop ---------- */
 
-function bindDrop(el, onFiles) {
+// Keep stray drops from navigating the browser to the dropped file.
+for (const type of ["dragover", "drop"]) window.addEventListener(type, (e) => e.preventDefault());
+
+function bindDrop(zone, onFiles) {
   let depth = 0;
-  el.addEventListener("dragenter", (e) => {
+  zone.addEventListener("dragenter", (e) => {
     e.preventDefault();
     depth += 1;
-    el.classList.add("over");
+    zone.classList.add("over");
   });
-  el.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    el.classList.add("over");
-  });
-  el.addEventListener("dragleave", () => {
+  zone.addEventListener("dragover", (e) => e.preventDefault());
+  zone.addEventListener("dragleave", () => {
     depth = Math.max(0, depth - 1);
-    if (depth === 0) el.classList.remove("over");
+    if (depth === 0) zone.classList.remove("over");
   });
-  el.addEventListener("drop", (e) => {
+  zone.addEventListener("drop", (e) => {
     e.preventDefault();
     depth = 0;
-    el.classList.remove("over");
+    zone.classList.remove("over");
     onFiles(Array.from(e.dataTransfer?.files ?? []));
   });
 }
 
-function bindPicker(el, input) {
-  el.addEventListener("click", (e) => {
-    if (e.target.closest("button")) return;
-    input.click();
-  });
-  el.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      input.click();
+/* ---------- reference & song: a file or a YouTube link ---------- */
+
+function createSource(root, { accepts, wrongType, filePreview, onChange }) {
+  const empty = root.querySelector(".source-empty");
+  const filled = root.querySelector(".source-filled");
+  const pick = empty.querySelector(".drop");
+  const link = empty.querySelector(".link-input");
+  const error = empty.querySelector(".field-error");
+  const preview = filled.querySelector(".source-preview");
+  const name = filled.querySelector(".source-name");
+  const clear = filled.querySelector(".source-clear");
+  const picker = root.querySelector(".source-file");
+  let objectUrl = null;
+
+  const source = {
+    file: null,
+    url: null,
+    set(file, youtube) {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = file ? URL.createObjectURL(file) : null;
+      source.file = file;
+      source.url = youtube?.href ?? null;
+      link.value = "";
+      link.removeAttribute("aria-invalid");
+      setError(error, "");
+
+      const has = Boolean(file || youtube);
+      empty.hidden = has;
+      filled.hidden = !has;
+      preview.replaceChildren();
+      name.textContent = file ? file.name : (youtube?.href ?? "");
+      name.title = name.textContent;
+      if (file) preview.append(filePreview(objectUrl));
+      else if (youtube?.id) {
+        const img = el("img", "yt");
+        img.alt = "";
+        img.src = `https://i.ytimg.com/vi/${youtube.id}/hqdefault.jpg`;
+        img.addEventListener("error", () => img.remove());
+        preview.append(img);
+      }
+      onChange?.();
+    },
+    /** Takes whatever is typed in the link box. False when it is not a usable link. */
+    commit() {
+      const text = link.value.trim();
+      if (!text) return true;
+      const youtube = parseYoutube(text);
+      if (!youtube) {
+        link.setAttribute("aria-invalid", "true");
+        setError(error, "유튜브 링크만 쓸 수 있어요.");
+        return false;
+      }
+      source.set(null, youtube);
+      return true;
+    },
+  };
+
+  function take(files) {
+    const file = files.find(accepts);
+    if (file) source.set(file);
+    else if (files.length) {
+      if (source.file || source.url) source.set(null);
+      setError(error, wrongType);
     }
+  }
+
+  bindDrop(root, take);
+  pick.addEventListener("click", () => picker.click());
+  picker.addEventListener("change", () => {
+    take(Array.from(picker.files));
+    picker.value = "";
+  });
+  link.addEventListener("change", () => source.commit());
+  link.addEventListener("input", (e) => {
+    link.removeAttribute("aria-invalid");
+    setError(error, "");
+    if (e.inputType === "insertFromPaste" && parseYoutube(link.value.trim())) source.commit();
+  });
+  link.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    if (source.commit() && (source.file || source.url)) clear.focus();
+  });
+  clear.addEventListener("click", () => {
+    source.set(null);
+    pick.focus();
+  });
+  return source;
+}
+
+const reference = createSource($("ref"), {
+  accepts: (f) => f.type.startsWith("video/") || VIDEO_EXT.test(f.name),
+  wrongType: "영상 파일을 넣어 주세요.",
+  filePreview(src) {
+    const video = el("video");
+    Object.assign(video, { src, muted: true, controls: true, playsInline: true, preload: "metadata" });
+    video.addEventListener("loadedmetadata", () => (video.currentTime = Math.min(1, video.duration / 3)), { once: true });
+    return video;
+  },
+  onChange() {
+    $("fallback").hidden = Boolean(reference.file || reference.url);
+  },
+});
+
+const music = createSource($("music"), {
+  accepts: (f) => f.type.startsWith("audio/") || AUDIO_EXT.test(f.name),
+  wrongType: "오디오 파일을 넣어 주세요.",
+  filePreview(src) {
+    const audio = el("audio");
+    Object.assign(audio, { src, controls: true, preload: "metadata" });
+    return audio;
+  },
+});
+
+/* ---------- my clips ---------- */
+
+const clips = []; // { file, node, thumb, pick }
+let heroClip = null;
+let thumbQueue = Promise.resolve();
+
+function mediaEvent(media, name) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(reject, 8000);
+    media.addEventListener(name, () => (clearTimeout(timer), resolve()), { once: true });
+    media.addEventListener("error", () => (clearTimeout(timer), reject()), { once: true });
   });
 }
 
-// Keep stray drops from navigating the browser to the dropped file.
-for (const type of ["dragover", "drop"]) window.addEventListener(type, (e) => e.preventDefault());
+/** Draws one frame of a local clip into its tile. One clip at a time, to keep decoder memory low. */
+async function grabThumb(clip) {
+  if (!clips.includes(clip)) return;
+  const video = el("video");
+  Object.assign(video, { muted: true, preload: "auto", playsInline: true });
+  const url = URL.createObjectURL(clip.file);
+  try {
+    const loaded = mediaEvent(video, "loadeddata");
+    video.src = url;
+    await loaded;
+    const seeked = mediaEvent(video, "seeked");
+    video.currentTime = Math.min(video.duration * 0.3, Math.max(0, video.duration - 0.1)) || 0;
+    await seeked;
+    const canvas = el("canvas");
+    canvas.width = 320;
+    canvas.height = 180;
+    const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+    const w = video.videoWidth * scale;
+    const h = video.videoHeight * scale;
+    canvas.getContext("2d").drawImage(video, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+    clip.thumb.replaceChildren(canvas, el("span", "clip-dur", clock(video.duration)));
+  } catch {
+    clip.thumb.replaceChildren(el("span", "clip-nothumb", "미리보기 없음"));
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
 
-bindDrop($("drop-clips"), addClips);
-bindDrop($("clips-box"), addClips);
-bindPicker($("drop-clips"), $("input-clips"));
-$("clips-add").addEventListener("click", () => $("input-clips").click());
-$("clips-clear").addEventListener("click", () => {
-  state.clips = [];
-  renderClips();
-});
-$("input-clips").addEventListener("change", (e) => {
+function makeClip(file) {
+  const clip = { file, node: el("li", "clip"), thumb: el("div", "clip-thumb"), pick: el("button", "clip-pick") };
+
+  const remove = el("button", "clip-remove", "×");
+  remove.type = "button";
+  remove.setAttribute("aria-label", `${file.name} 빼기`);
+  remove.addEventListener("click", () => {
+    const at = clips.indexOf(clip);
+    clips.splice(at, 1);
+    if (heroClip === clip) heroClip = null;
+    clip.node.remove();
+    syncClips();
+    const next = clips[Math.min(at, clips.length - 1)];
+    (next ? next.node.querySelector(".clip-remove") : $("clips-drop")).focus();
+  });
+
+  clip.pick.type = "button";
+  clip.pick.setAttribute("aria-label", `${file.name} 후렴 주인공`);
+  clip.pick.append(clip.thumb, el("span", "clip-badge", "후렴"));
+  clip.pick.addEventListener("click", () => {
+    heroClip = heroClip === clip ? null : clip;
+    syncClips();
+  });
+
+  const name = el("span", "clip-name", file.name);
+  name.title = file.name;
+  const frame = el("div", "clip-frame");
+  frame.append(clip.pick, remove);
+  clip.node.append(frame, name);
+  return clip;
+}
+
+function syncClips() {
+  const has = clips.length > 0;
+  $("clips").hidden = !has;
+  $("clips-drop").hidden = has;
+  $("clip-count").textContent = has ? `${clips.length}개` : "";
+  $("clip-hint").hidden = clips.length < 2;
+  for (const clip of clips) {
+    clip.pick.disabled = clips.length < 2;
+    clip.pick.setAttribute("aria-pressed", String(heroClip === clip));
+  }
+}
+
+function addClips(files) {
+  let skipped = false;
+  for (const file of files) {
+    if (!file.type.startsWith("video/") && !VIDEO_EXT.test(file.name)) {
+      skipped = true;
+      continue;
+    }
+    const same = (c) => c.file.name === file.name && c.file.size === file.size && c.file.lastModified === file.lastModified;
+    if (clips.some(same)) continue;
+    const clip = makeClip(file);
+    clips.push(clip);
+    $("clips").lastElementChild.before(clip.node);
+    thumbQueue = thumbQueue.then(() => grabThumb(clip));
+  }
+  setError($("form-error"), skipped ? "클립은 영상 파일만 넣을 수 있어요." : "");
+  syncClips();
+}
+
+bindDrop($("clips-block"), addClips);
+$("clips-drop").addEventListener("click", () => $("clips-file").click());
+$("clip-add").addEventListener("click", () => $("clips-file").click());
+$("clips-file").addEventListener("change", (e) => {
   addClips(Array.from(e.target.files));
   e.target.value = "";
 });
 
-function pickMusic(files) {
-  const file = files.find(isAudio);
-  if (!file) {
-    if (files.length) showError("오디오 파일(MP3, WAV)만 선택할 수 있어요.");
-    return;
-  }
-  clearError();
-  setMusic(file);
-}
-
-bindDrop($("drop-music"), pickMusic);
-bindPicker($("drop-music"), $("input-music"));
-$("music-clear").addEventListener("click", () => setMusic(null));
-$("input-music").addEventListener("change", (e) => {
-  pickMusic(Array.from(e.target.files));
-  e.target.value = "";
-});
-
-/* ---------- style chips ---------- */
-
-function renderChips() {
-  const root = $("chips");
-  const nodes = state.presets.map((p) => {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "chip";
-    chip.setAttribute("role", "radio");
-    chip.dataset.id = p.id;
-    chip.textContent = PRESET_TITLES[p.id] ?? p.name;
-    chip.addEventListener("click", () => {
-      state.preset = p.id;
-      state.reference = null;
-      syncChips();
-    });
-    return chip;
-  });
-
-  const ref = document.createElement("div");
-  ref.className = "chip chip-ref";
-  ref.id = "chip-ref";
-  nodes.push(ref);
-
-  root.replaceChildren(...nodes);
-  syncChips();
-}
-
-function syncChips() {
-  for (const chip of $("chips").querySelectorAll(".chip[data-id]")) {
-    const on = !state.reference && chip.dataset.id === state.preset;
-    chip.setAttribute("aria-checked", String(on));
-  }
-
-  const ref = $("chip-ref");
-  if (!ref) return;
-  ref.classList.toggle("has-file", Boolean(state.reference));
-  const pick = document.createElement("button");
-  pick.type = "button";
-  pick.className = "pick";
-  const nodes = [pick];
-  if (state.reference) {
-    pick.className = "pick ref-name";
-    pick.textContent = state.reference.name;
-    pick.title = state.reference.name;
-    const x = document.createElement("button");
-    x.type = "button";
-    x.className = "x";
-    x.setAttribute("aria-label", "레퍼런스 영상 지우기");
-    x.textContent = "×";
-    x.addEventListener("click", () => {
-      state.reference = null;
-      syncChips();
-    });
-    nodes.push(x);
-  } else {
-    pick.textContent = "+ 레퍼런스 영상";
-  }
-  pick.addEventListener("click", () => $("input-ref").click());
-  ref.replaceChildren(...nodes);
-}
-
-$("input-ref").addEventListener("change", (e) => {
-  const file = e.target.files[0];
-  e.target.value = "";
-  if (!file) return;
-  if (!isVideo(file)) {
-    showError("레퍼런스는 영상 파일이어야 해요.");
-    return;
-  }
-  clearError();
-  state.reference = file;
-  syncChips();
-});
-
+/** Until the list arrives (or if it fails) the single default option stands for the server's default style. */
 async function loadPresets() {
+  const { presets } = await api("/api/presets").catch(() => ({ presets: [] }));
+  if (presets.length) $("preset").replaceChildren(...presets.map((p) => new Option(PRESET_TITLES[p.id] ?? p.name, p.id)));
+}
+
+function resetComposer() {
+  form.reset();
+  reference.set(null);
+  music.set(null);
+  for (const clip of clips.splice(0)) clip.node.remove();
+  heroClip = null;
+  setError($("form-error"), "");
+  syncClips();
+}
+
+/* ---------- views & routing ---------- */
+
+const views = {
+  composer: $("view-composer"),
+  progress: $("view-progress"),
+  result: $("view-result"),
+  error: $("view-error"),
+};
+const player = $("player");
+const refPlayer = $("ref-player");
+
+let generation = 0; // bumps on every navigation so stale polls stop
+let uploading = false;
+
+function show(name) {
+  const changed = views[name].hidden;
+  for (const [key, node] of Object.entries(views)) node.hidden = key !== name;
+  if (name !== "result") {
+    player.pause();
+    refPlayer.pause();
+  }
+  if (name !== "composer") for (const media of views.composer.querySelectorAll("video, audio")) media.pause();
+
+  const action = $("header-action");
+  action.hidden = uploading;
+  action.textContent = name === "composer" ? "샘플로 해보기" : "새 프로젝트";
+  action.dataset.action = name === "composer" ? "demo" : "new";
+
+  if (changed) {
+    window.scrollTo({ top: 0 });
+    views[name].querySelector("h1[tabindex]")?.focus({ preventScroll: true });
+  }
+}
+
+function navigate(id) {
+  history.pushState(null, "", id ? `#${id}` : location.pathname);
+  route();
+}
+
+function route() {
+  generation += 1;
+  const id = location.hash.slice(1);
+  if (/^\w+$/.test(id)) follow(id, generation);
+  else show("composer");
+}
+
+window.addEventListener("popstate", route);
+
+async function follow(id, mine) {
+  while (mine === generation) {
+    let job;
+    try {
+      job = await api(`/api/jobs/${id}`);
+    } catch (err) {
+      if (mine !== generation) return;
+      if (err.status === 404) return showFailure(null, "이 작업을 찾을 수 없어요.");
+      $("progress-note").textContent = "서버에 다시 연결하는 중";
+      if (views.progress.hidden) {
+        renderProgress({ title: "불러오는 중" });
+        show("progress");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      continue;
+    }
+    if (mine !== generation) return;
+
+    if (job.status === "done") {
+      if (job.manifest?.cuts?.length) return renderResult(job);
+      return showFailure(job, "만들어진 영상이 없어요.");
+    }
+    if (job.status === "error") return showFailure(job);
+
+    renderProgress({
+      title: job.rerollCount ? "새로 뽑는 중" : job.unlocked ? "고화질로 만드는 중" : "만드는 중",
+      pct: job.progress?.pct,
+      stage: job.progress?.stage,
+      detail: job.progress?.detail,
+      hasReference: job.hasReference,
+      elapsed: job.elapsed,
+    });
+    show("progress");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+  }
+}
+
+/* ---------- progress ---------- */
+
+for (const [key, label] of STAGES) {
+  const li = el("li");
+  li.dataset.stage = key;
+  li.append(el("span", "step-name", label), el("span", "step-state"));
+  $("steps").append(li);
+}
+
+function renderProgress({ title, pct, stage, detail, hasReference = true, elapsed }) {
+  $("progress-title").textContent = title;
+  $("progress-note").textContent = uploading ? "올리는 동안은 창을 닫지 마세요" : "창을 닫아도 계속 진행돼요";
+  $("progress-elapsed").textContent = elapsed === undefined ? "" : `${clock(elapsed)} 경과`;
+
+  const known = typeof pct === "number";
+  $("progress-pct").textContent = known ? `${Math.round(pct)}%` : "준비 중";
+  const bar = $("progress-bar");
+  bar.classList.toggle("indeterminate", !known);
+  if (known) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+  else bar.removeAttribute("aria-valuenow");
+  bar.style.setProperty("--p", `${known ? pct : 0}%`);
+
+  const active = stage === "done" ? STAGES.length : STAGES.findIndex(([key]) => key === stage);
+  for (const [i, li] of Array.from($("steps").children).entries()) {
+    li.hidden = li.dataset.stage === "watch" && !hasReference;
+    const state = i < active ? "done" : i === active ? "active" : "todo";
+    li.dataset.state = state;
+    if (state === "active") li.setAttribute("aria-current", "step");
+    else li.removeAttribute("aria-current");
+    li.lastElementChild.textContent = state === "done" ? "완료" : state === "active" ? detail || "진행 중" : "";
+  }
+}
+
+/* ---------- failure ---------- */
+
+let failedJob = null;
+
+function showFailure(job, message) {
+  failedJob = job;
+  const log = job?.error?.trim() ?? "";
+  $("error-title").textContent =
+    message ?? ERROR_MESSAGES.find(([pattern]) => pattern.test(log))?.[1] ?? "뮤직비디오를 만들지 못했어요.";
+  $("error-log").textContent = log.slice(-6000);
+  $("error-details").hidden = !log;
+  $("error-details").open = false;
+  $("retry").hidden = !(job?.status === "error" && job.canRerender);
+  $("previous").hidden = !job?.manifest?.cuts?.length;
+  show("error");
+}
+
+$("retry").addEventListener("click", async () => {
+  const { id } = failedJob;
+  $("retry").disabled = true;
   try {
-    const data = await api("/api/presets");
-    state.presets = (data.presets ?? []).slice(0, 5);
-    state.preset = state.presets[0]?.id ?? null;
-    renderChips();
+    await postJson(`/api/jobs/${id}/retry`, {});
+    route();
   } catch (err) {
-    $("chips").replaceChildren();
-    state.preset = "kpop_hype_drop";
-    showError(err.message);
-  }
-}
-
-/* ---------- details ---------- */
-
-$("aspect").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-v]");
-  if (!btn) return;
-  state.aspect = btn.dataset.v;
-  for (const b of $("aspect").querySelectorAll("button")) {
-    const on = b === btn;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-checked", String(on));
+    showFailure(failedJob, err.message);
+  } finally {
+    $("retry").disabled = false;
   }
 });
+$("previous").addEventListener("click", () => renderResult(failedJob));
+$("back").addEventListener("click", () => navigate(null));
 
-$("tone").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-v]");
-  if (!btn) return;
-  state.tone = btn.dataset.v;
-  for (const b of $("tone").querySelectorAll("button")) {
-    const on = b === btn;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-checked", String(on));
-  }
-});
+/* ---------- starting a job ---------- */
 
-/* ---------- job start ---------- */
-
-function setProgress(text, percent = null) {
-  $("progress-stage").textContent = text;
-  const bar = document.querySelector(".bar");
-  bar.classList.toggle("determinate", percent !== null);
-  if (percent !== null) bar.style.setProperty("--p", `${percent}%`);
-  else bar.style.removeProperty("--p");
-}
-
-function uploadJob(form) {
+function upload(data) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/jobs");
     xhr.responseType = "json";
     xhr.upload.addEventListener("progress", (e) => {
-      if (!e.lengthComputable) return;
-      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-      setProgress(`파일 올리는 중 ${pct}%`, pct);
+      if (e.lengthComputable) renderProgress({ title: "파일 올리는 중", pct: (e.loaded / e.total) * 100 });
     });
-    xhr.upload.addEventListener("load", () => setProgress("준비 중"));
+    xhr.upload.addEventListener("load", () => renderProgress({ title: "만드는 중" }));
     xhr.addEventListener("load", () => {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response) resolve(xhr.response);
-      else reject(new Error(errorText(xhr.response, "업로드에 실패했어요.")));
+      else reject(Object.assign(new Error(xhr.response?.error || "업로드에 실패했어요."), { log: xhr.response?.log }));
     });
-    xhr.addEventListener("error", () => reject(new Error("서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.")));
-    xhr.send(form);
+    xhr.addEventListener("error", () => reject(new Error("서버에 연결할 수 없어요.")));
+    xhr.send(data);
   });
 }
 
-async function startJob(request) {
-  clearError();
-  state.busyLabel = null;
-  setProgress("준비 중");
+async function start(title, request) {
+  setError($("form-error"), "");
+  generation += 1;
+  uploading = true;
+  renderProgress({ title });
   show("progress");
   try {
     const job = await request();
-    trackJob(job);
+    uploading = false;
+    navigate(job.id);
   } catch (err) {
-    showError(err.message);
-    show(state.doneJob ? "result" : "composer");
-  }
-}
-
-function composerValues() {
-  return {
-    title: $("title").value.trim() || "My MV",
-    story: $("story").value.trim(),
-    aspect: state.aspect,
-    tone: state.tone,
-    heroClip: state.heroClip ? state.heroClip.name : undefined,
-    keepClipAudio: $("keep-audio").checked,
-    microLoops: $("micro-loops").checked,
-  };
-}
-
-$("form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  if (state.clips.length === 0) {
-    showError("영상 클립을 먼저 추가해 주세요.");
-    $("drop-clips").classList.add("attention");
-    return;
-  }
-  if (!state.music) {
-    showError("노래를 추가해 주세요.");
-    $("drop-music").classList.add("attention");
-    return;
-  }
-
-  const v = composerValues();
-  const form = new FormData();
-  for (const clip of state.clips) form.append("clips", clip);
-  form.append("music", state.music);
-  if (state.reference) form.append("reference", state.reference);
-  form.append("preset", state.preset ?? "kpop_hype_drop");
-  form.append("title", v.title);
-  form.append("story", v.story);
-  form.append("aspect", v.aspect);
-  form.append("tone", v.tone);
-  if (v.heroClip) form.append("heroClip", v.heroClip);
-  form.append("keepClipAudio", String(v.keepClipAudio));
-  form.append("microLoops", String(v.microLoops));
-
-  state.doneJob = null;
-  startJob(() => uploadJob(form));
-});
-
-$("demo-btn").addEventListener("click", () => {
-  const v = composerValues();
-  state.doneJob = null;
-  startJob(() =>
-    postJson("/api/jobs/demo", {
-      title: $("title").value.trim() || undefined,
-      story: v.story || undefined,
-      aspect: v.aspect,
-      tone: v.tone,
-      heroClip: v.heroClip,
-      keepClipAudio: v.keepClipAudio,
-      microLoops: v.microLoops,
-      preset: state.preset ?? undefined,
-      useDemoReference: false,
-    }),
-  );
-});
-
-/* ---------- polling ---------- */
-
-function stageText(job) {
-  if (state.busyLabel) return state.busyLabel;
-  const s = (job.stage || "").toLowerCase();
-  if (/analy/.test(s)) return "노래와 스타일 분석 중";
-  if (/index|direct/.test(s)) return "클립을 골라 컷 편집 중";
-  if (/queue|upload/.test(s)) return "준비 중";
-  return "만드는 중";
-}
-
-function trackJob(job) {
-  state.job = job;
-  history.replaceState(null, "", `#${job.id}`);
-  clearInterval(pollTimer);
-  pollFails = 0;
-  handleJob(job);
-  if (job.status === "queued" || job.status === "running") {
-    pollTimer = setInterval(tick, 1200);
-  }
-}
-
-async function tick() {
-  if (pollBusy || !state.job) return;
-  pollBusy = true;
-  try {
-    const job = await api(`/api/jobs/${state.job.id}`);
-    pollFails = 0;
-    state.job = job;
-    handleJob(job);
-    if (job.status === "done" || job.status === "error") clearInterval(pollTimer);
-  } catch (err) {
-    pollFails += 1;
-    if (pollFails >= 4) {
-      clearInterval(pollTimer);
-      showError(err.message);
-      show(state.doneJob ? "result" : "composer");
-    }
-  } finally {
-    pollBusy = false;
-  }
-}
-
-function handleJob(job) {
-  if (job.status === "queued" || job.status === "running") {
-    setProgress(stageText(job));
-    show("progress");
-    return;
-  }
-  state.busyLabel = null;
-  if (job.status === "error") {
-    showError(errorText({ error: job.error }, "영상을 만들지 못했어요. 다시 시도해 주세요."));
-    show(state.doneJob ? "result" : "composer");
-    return;
-  }
-  if (job.manifest?.cuts?.length) {
-    state.doneJob = job;
-    state.cutIndex = Math.min(state.cutIndex, job.manifest.cuts.length - 1);
-    renderResult();
-    show("result");
-  } else {
-    showError("결과 영상을 찾지 못했어요. 다시 시도해 주세요.");
+    uploading = false;
+    if (err.log) return showFailure({ error: err.log }, err.message);
+    setError($("form-error"), err.message);
     show("composer");
   }
 }
 
-/* ---------- result ---------- */
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const formError = $("form-error");
+  setError(formError, "");
 
-const player = $("player");
-
-function fileUrl(job, cut, ext, download = false) {
-  const base = `/api/jobs/${job.id}/files/cuts/${encodeURIComponent(cut.variant_id)}.${ext}`;
-  const params = new URLSearchParams();
-  if (download) params.set("download", "1");
-  else params.set("v", `${job.rerollCount}-${job.unlocked ? 1 : 0}`);
-  return `${base}?${params}`;
-}
-
-function renderResult() {
-  const job = state.doneJob;
-  const cuts = job.manifest.cuts;
-
-  $("tabs").replaceChildren(
-    ...cuts.map((cut, i) => {
-      const tab = document.createElement("button");
-      tab.type = "button";
-      tab.className = "tab";
-      tab.setAttribute("role", "tab");
-      tab.textContent = CUT_LABELS[i] ?? `컷 ${i + 1}`;
-      tab.addEventListener("click", () => selectCut(i, true));
-      return tab;
-    }),
-  );
-
-  const unlocked = Boolean(job.unlocked);
-  $("unlock-open").hidden = unlocked;
-  $("save").hidden = !unlocked;
-  $("menu").hidden = !unlocked;
-  $("menu").open = false;
-
-  selectCut(state.cutIndex, false);
-}
-
-function selectCut(index, keepPlace) {
-  const job = state.doneJob;
-  const cut = job.manifest.cuts[index];
-  state.cutIndex = index;
-
-  for (const [i, tab] of Array.from($("tabs").children).entries()) {
-    tab.setAttribute("aria-selected", String(i === index));
+  const linksOk = [reference.commit(), music.commit()].every(Boolean);
+  if (!linksOk) {
+    setError(formError, "링크를 확인해 주세요.");
+    return;
+  }
+  if (!clips.length) {
+    setError(formError, "내 클립을 하나 이상 넣어 주세요.");
+    $("clips-drop").focus();
+    return;
+  }
+  if (!music.file && !music.url) {
+    setError(formError, "노래를 넣어 주세요.");
+    $("music").querySelector(".drop").focus();
+    return;
   }
 
-  const wasPlaying = keepPlace && !player.paused;
-  const at = keepPlace ? player.currentTime : 0;
-  const [w, h] = String(cut.aspect || job.aspect || "16:9").split(":").map(Number);
-  const ratio = w > 0 && h > 0 ? w / h : 16 / 9;
+  const fields = form.elements;
+  const data = new FormData();
+  for (const clip of clips) data.append("clips", clip.file);
+  if (music.file) data.append("music", music.file);
+  else data.append("musicUrl", music.url);
+  if (reference.file) data.append("reference", reference.file);
+  else if (reference.url) data.append("referenceUrl", reference.url);
+  else data.append("preset", fields.preset.value);
+  // With a reference the mood follows it.
+  data.append("tone", reference.file || reference.url ? "auto" : fields.tone.value);
+  data.append("duration", fields.duration.value);
+  data.append("aspect", fields.aspect.value);
+  data.append("title", fields.title.value.trim());
+  data.append("story", fields.story.value.trim());
+  data.append("keepClipAudio", String(fields.keepClipAudio.checked));
+  data.append("microLoops", String(fields.microLoops.checked));
+  if (heroClip && clips.length > 1) data.append("heroIndex", String(clips.indexOf(heroClip)));
+
+  start("파일 올리는 중", () => upload(data));
+});
+
+$("header-action").addEventListener("click", (e) => {
+  if (e.currentTarget.dataset.action === "demo") {
+    start("샘플 준비 중", () => postJson("/api/jobs/demo", { aspect: form.elements.aspect.value }));
+    return;
+  }
+  resetComposer();
+  navigate(null);
+});
+
+$("wordmark").addEventListener("click", (e) => {
+  e.preventDefault();
+  if (!uploading && location.hash) navigate(null);
+});
+
+/* ---------- result ---------- */
+
+const timeline = $("timeline");
+let result = null; // { job, rev, index, cut, total, segment, pendingSeek }
+let frameRequest = 0;
+
+/** A file below the job's output folder; `rev` defeats caching across re-renders. */
+function fileUrl(path, download = false) {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return `/api/jobs/${result.job.id}/files/${encoded}?${download ? "download=1" : `v=${result.rev}`}`;
+}
+
+function thumbNode(path, className, fallback) {
+  const box = el("span", className);
+  if (!path) {
+    box.textContent = fallback;
+    return box;
+  }
+  const img = el("img");
+  img.alt = "";
+  img.loading = "lazy";
+  img.src = fileUrl(path);
+  img.addEventListener("error", () => box.replaceChildren(fallback));
+  box.append(img);
+  return box;
+}
+
+function renderResult(job) {
+  const rev = `${job.id}-${job.renderedAt}`;
+  const cuts = job.manifest.cuts;
+
+  if (result?.rev !== rev) {
+    const index = result?.job.id === job.id ? Math.min(result.index, cuts.length - 1) : 0;
+    result = { job, rev, index, cut: null, total: 0, segment: null, pendingSeek: null };
+    player.removeAttribute("src");
+    refPlayer.removeAttribute("src");
+    refPlayer.load();
+    $("compare").checked = false;
+
+    $("cuts").replaceChildren(
+      ...cuts.map((cut, i) => {
+        const label = el("label");
+        const radio = el("input");
+        Object.assign(radio, { type: "radio", name: "cut", checked: i === index });
+        radio.addEventListener("change", () => selectCut(i));
+        const face = el("span");
+        face.append(el("b", "", cut.variant_title || `컷 ${i + 1}`));
+        label.title = cut.variant_tagline || "";
+        label.append(radio, face);
+        return label;
+      }),
+    );
+
+    $("result-title").textContent = job.manifest.title || job.title || "뮤직비디오";
+    $("save").hidden = !job.unlocked;
+    $("unlock-open").hidden = job.unlocked;
+    $("menu").hidden = !job.unlocked;
+    $("menu").open = false;
+    $("reroll").hidden = !job.canRerender;
+    selectCut(index);
+  }
+  show("result");
+}
+
+function selectCut(index) {
+  const cut = result.job.manifest.cuts[index];
+  const resume =
+    result.pendingSeek ?? (result.cut ? { time: player.currentTime, play: !player.paused } : { time: 0, play: false });
+  result.index = index;
+  result.cut = cut;
+  result.segment = null;
+  result.pendingSeek = resume;
+  const last = cut.segments.at(-1);
+  result.total = Math.max(cut.duration || 0, last?.timeline_out || 0) || 1;
+
+  const [w, h] = String(cut.aspect || result.job.aspect || "16:9").split(":").map(Number);
   const stage = $("stage");
   stage.style.setProperty("--ar", `${w || 16} / ${h || 9}`);
-  stage.style.setProperty("--arn", String(ratio));
-  $("timeline").style.setProperty("--arn", String(ratio));
+  stage.style.setProperty("--arn", String(w / h || 16 / 9));
 
-  player.src = fileUrl(job, cut, "mp4");
-  player.addEventListener(
-    "loadedmetadata",
-    () => {
-      if (at > 0 && at < player.duration) player.currentTime = at;
-      if (wasPlaying) player.play().catch(() => {});
-    },
-    { once: true },
-  );
-
-  renderTimeline(cut);
-  const crafted = cut.segments.some((s) => s.is_hero_motif || s.punch_in_audio || s.loop_mode === "ping_pong");
-  const toneTag = crafted ? TONE_LABELS[job.tone] : null;
-  $("meta").textContent =
-    `${Math.round(cut.bpm)} BPM · ${cut.segment_count}컷 · ${cut.duration.toFixed(1)}초` + (toneTag ? ` · ${toneTag}` : "");
-  $("save").href = fileUrl(job, cut, "mp4", true);
-
+  player.src = fileUrl(`cuts/${cut.variant_id}.mp4`);
+  $("save").href = fileUrl(`cuts/${cut.variant_id}.mp4`, true);
   $("menu-pop").replaceChildren(
     ...["fcpxml", "edl", "otio"].map((ext) => {
-      const a = document.createElement("a");
-      a.href = fileUrl(job, cut, ext, true);
+      const a = el("a", "", ext.toUpperCase());
+      a.href = fileUrl(`cuts/${cut.variant_id}.${ext}`, true);
       a.download = "";
-      a.textContent = `.${ext}`;
       return a;
     }),
   );
+
+  const bpm = cut.bpm || result.job.manifest.audio?.bpm;
+  $("result-meta").textContent = [bpm && `${Math.round(bpm)} BPM`, `${cut.segments.length}컷`, clock(result.total)]
+    .filter(Boolean)
+    .join(" · ");
+
+  // Comparison needs the reference file and a segment → reference shot mapping (older projects have neither).
+  const comparable = result.job.referenceReady && cut.segments.some((s) => s.ref_start != null);
+  $("compare-toggle").hidden = !comparable;
+  if (!comparable) $("compare").checked = false;
+  applyCompare();
+
+  renderTimeline(cut);
+  renderCasting(cut);
+  update(true);
 }
+
+player.addEventListener("loadedmetadata", () => {
+  const resume = result?.pendingSeek;
+  if (!resume) return;
+  result.pendingSeek = null;
+  if (resume.time > 0) player.currentTime = Math.min(resume.time, Math.max(0, player.duration - 0.05));
+  if (resume.play) player.play().catch(() => {});
+  update(true);
+});
 
 function renderTimeline(cut) {
-  const total = cut.segments.reduce((sum, s) => sum + s.duration, 0) || 1;
-  const groups = [];
-  let t = 0;
-  for (const seg of cut.segments) {
-    const last = groups[groups.length - 1];
-    if (last && last.section === seg.section) {
-      last.duration += seg.duration;
-      last.end = t + seg.duration;
-    } else {
-      groups.push({ section: seg.section, duration: seg.duration, start: t, end: t + seg.duration });
-    }
-    t += seg.duration;
-  }
+  const audio = result.job.manifest.audio ?? {};
+  const total = result.total;
+  const percent = (t) => `${(Math.min(t, total) / total) * 100}%`;
 
-  const bars = groups.map((g) => {
-    const bar = document.createElement("span");
-    bar.className = "seg-bar";
-    bar.style.flex = `${g.duration / total} 0 0`;
-    bar.style.background = SECTION_COLORS[g.section] ?? "var(--sec-outro)";
-    bar.dataset.end = String(g.end);
-    bar.title = g.section;
-    return bar;
-  });
-  const head = document.createElement("i");
-  head.className = "head";
-  $("timeline").replaceChildren(...bars, head);
-  $("timeline").dataset.total = String(total);
-  syncHead();
+  const curve = audio.energy_curve ?? [];
+  const times = audio.energy_times?.length === curve.length ? audio.energy_times : null;
+  const span = audio.duration || total;
+  let path = "M0,100";
+  let x = 0;
+  for (let i = 0; i < curve.length; i++) {
+    const t = times ? times[i] : (i / Math.max(1, curve.length - 1)) * span;
+    if (t > total) break;
+    x = ((t / total) * 1000).toFixed(1);
+    path += `L${x},${(100 - Math.max(0, Math.min(1, curve[i])) * 92).toFixed(1)}`;
+  }
+  $("tl-energy").firstElementChild.setAttribute("d", `${path}L${x},100Z`);
+
+  $("tl-sections").replaceChildren(
+    ...(audio.sections ?? [])
+      .filter((s) => s.start < total)
+      .map((s) => {
+        const node = el("span", "", SECTION_LABELS[s.label] ?? s.label);
+        node.style.left = percent(s.start);
+        node.style.width = percent(Math.min(s.end, total) - s.start);
+        return node;
+      }),
+  );
+
+  $("tl-segments").replaceChildren(
+    ...cut.segments.map((seg) => {
+      const node = thumbNode(seg.thumb, "tl-seg", "");
+      node.style.left = percent(seg.timeline_in);
+      node.style.width = percent(seg.duration);
+      node.title = clipLabel(seg.source_name);
+      return node;
+    }),
+  );
+  timeline.setAttribute("aria-valuemax", String(Math.round(total)));
 }
 
-function syncHead() {
-  const tl = $("timeline");
-  const total = Number(tl.dataset.total) || player.duration || 1;
-  const t = player.currentTime || 0;
-  const head = tl.querySelector(".head");
-  if (head) head.style.left = `${Math.min(100, (t / total) * 100)}%`;
-  for (const bar of tl.querySelectorAll(".seg-bar")) {
-    bar.classList.toggle("past", Number(bar.dataset.end) <= t);
-  }
+function renderCasting(cut) {
+  const casting = cut.casting ?? [];
+  $("casting").hidden = !casting.length;
+  $("casting-list").replaceChildren(
+    ...casting.map((role) => {
+      const button = el("button", "role");
+      button.type = "button";
+      const pair = el("span", "role-pair");
+      pair.append(
+        thumbNode(role.ref_thumb, "role-thumb", role.group),
+        el("span", "role-arrow", "→"),
+        thumbNode(role.thumb, "role-thumb", "?"),
+      );
+      const caption = el("span", "role-caption");
+      caption.append(
+        el("b", "", role.group),
+        el("span", "role-name", clipLabel(role.source_name)),
+        el("span", "role-count", `${role.shot_count}장면`),
+      );
+      button.append(pair, caption);
+      button.setAttribute("aria-label", `레퍼런스 장면 ${role.group} 역할은 ${clipLabel(role.source_name)}. 첫 장면 보기`);
+      button.addEventListener("click", () => {
+        const first = cut.segments.find((s) => s.ref_group === role.group);
+        if (!first) return;
+        player.currentTime = first.timeline_in + 0.01;
+        $("stage").scrollIntoView({ block: "nearest" });
+      });
+      const li = el("li");
+      li.append(button);
+      return li;
+    }),
+  );
 }
 
-player.addEventListener("timeupdate", syncHead);
-player.addEventListener("seeked", syncHead);
+/** Playhead, current section/lyric and the synced reference for the player's current time. */
+function update(seeked) {
+  if (!result?.cut) return;
+  const t = result.pendingSeek?.time ?? player.currentTime ?? 0;
+  const { segments } = result.cut;
+  let segment = segments[0];
+  for (const s of segments) {
+    if (s.timeline_in > t) break;
+    segment = s;
+  }
+  const changed = segment !== result.segment;
+  result.segment = segment;
 
-$("timeline").addEventListener("click", (e) => {
-  const rect = $("timeline").getBoundingClientRect();
-  const total = Number($("timeline").dataset.total) || player.duration;
-  if (!rect.width || !total) return;
-  player.currentTime = Math.max(0, Math.min(total, ((e.clientX - rect.left) / rect.width) * total));
+  $("tl-head").style.left = `${Math.min(100, (t / result.total) * 100)}%`;
+  const audio = result.job.manifest.audio ?? {};
+  const label = audio.sections?.find((s) => t >= s.start && t < s.end)?.label ?? segment?.section;
+  const lyric = audio.lyrics?.length
+    ? audio.lyrics.find((l) => t >= l.start && t < l.end)?.text
+    : segment?.lyric_text;
+  const time = `${clock(t)} / ${clock(result.total)}`;
+  const section = SECTION_LABELS[label] ?? label ?? "";
+  if ($("readout-time").textContent !== time) {
+    $("readout-time").textContent = time;
+    timeline.setAttribute("aria-valuenow", String(Math.round(t)));
+    timeline.setAttribute("aria-valuetext", `${clock(t)} ${section}`);
+  }
+  if ($("readout-section").textContent !== section) $("readout-section").textContent = section;
+  if ($("readout-lyric").textContent !== (lyric ?? "")) $("readout-lyric").textContent = lyric ?? "";
+
+  syncReference(t, segment, seeked || changed);
+}
+
+/**
+ * Keeps the muted reference on the shot that the current segment recreates. The position inside the segment
+ * is scaled into the shot's [ref_start, ref_end]; it only seeks on a new segment, a user seek or >0.25s drift.
+ */
+function syncReference(t, segment, jump) {
+  if (!$("compare").checked) return;
+  if (segment?.ref_start == null || refPlayer.readyState === 0) {
+    refPlayer.pause();
+    return;
+  }
+  const shot = Math.max(0, segment.ref_end - segment.ref_start);
+  const length = segment.timeline_out - segment.timeline_in;
+  const scale = length > 0 ? shot / length : 1;
+  const target = segment.ref_start + Math.max(0, Math.min((t - segment.timeline_in) * scale, shot - 0.03));
+  const rate = Math.max(0.25, Math.min(4, scale || 1));
+  if (refPlayer.playbackRate !== rate) refPlayer.playbackRate = rate;
+  if (jump || (!refPlayer.seeking && Math.abs(refPlayer.currentTime - target) > 0.25)) refPlayer.currentTime = target;
+
+  const playing = !player.paused && !player.ended && player.readyState > 2;
+  if (playing && refPlayer.paused) refPlayer.play().catch(() => {});
+  else if (!playing && !refPlayer.paused) refPlayer.pause();
+}
+
+function applyCompare() {
+  const on = $("compare").checked;
+  $("stage").classList.toggle("comparing", on);
+  $("frame-ref").hidden = !on;
+  $("player-caption").hidden = !on;
+  if (!on) refPlayer.pause();
+  else if (!refPlayer.getAttribute("src")) refPlayer.src = `/api/jobs/${result.job.id}/reference`;
+}
+
+$("compare").addEventListener("change", () => {
+  applyCompare();
+  update(true);
+});
+refPlayer.addEventListener("loadedmetadata", () => update(true));
+
+function followPlayback() {
+  update(false);
+  frameRequest = player.paused ? 0 : requestAnimationFrame(followPlayback);
+}
+player.addEventListener("play", () => {
+  if (!frameRequest) frameRequest = requestAnimationFrame(followPlayback);
+});
+for (const type of ["pause", "waiting", "playing"]) player.addEventListener(type, () => update(false));
+for (const type of ["seeking", "seeked", "timeupdate"]) {
+  player.addEventListener(type, () => update(type !== "timeupdate"));
+}
+
+function seekTo(time) {
+  if (!result) return;
+  player.currentTime = Math.max(0, Math.min(result.total, time));
+}
+
+function seekToPointer(e) {
+  const rect = timeline.getBoundingClientRect();
+  if (rect.width) seekTo(((e.clientX - rect.left) / rect.width) * result.total);
+}
+timeline.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  timeline.setPointerCapture(e.pointerId);
+  seekToPointer(e);
+});
+timeline.addEventListener("pointermove", (e) => {
+  if (timeline.hasPointerCapture(e.pointerId)) seekToPointer(e);
+});
+timeline.addEventListener("keydown", (e) => {
+  const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageDown: -5, PageUp: 5 }[e.key];
+  if (step) seekTo(player.currentTime + step);
+  else if (e.key === "Home") seekTo(0);
+  else if (e.key === "End") seekTo(result.total - 0.1);
+  else if (e.key === " " || e.key === "Enter") {
+    if (player.paused) player.play().catch(() => {});
+    else player.pause();
+  } else return;
+  e.preventDefault();
 });
 
 /* ---------- result actions ---------- */
 
 $("reroll").addEventListener("click", async () => {
-  clearError();
-  player.pause();
-  state.busyLabel = "새로 뽑는 중";
-  setProgress(state.busyLabel);
-  show("progress");
+  $("reroll").disabled = true;
   try {
-    trackJob(await postJson(`/api/jobs/${state.doneJob.id}/reroll`, {}));
+    await postJson(`/api/jobs/${result.job.id}/reroll`, {});
+    route();
   } catch (err) {
-    state.busyLabel = null;
-    showError(err.message);
-    show("result");
+    showFailure(result.job, err.message);
+  } finally {
+    $("reroll").disabled = false;
   }
 });
 
-$("restart").addEventListener("click", () => {
-  clearInterval(pollTimer);
-  player.pause();
-  player.removeAttribute("src");
-  player.load();
-  state.job = null;
-  state.doneJob = null;
-  state.cutIndex = 0;
-  history.replaceState(null, "", location.pathname);
-  clearError();
-  show("composer");
-});
-
-$("wordmark").addEventListener("click", (e) => {
-  e.preventDefault();
-  if (state.job?.status === "queued" || state.job?.status === "running") return;
-  if (state.doneJob) $("restart").click();
-  else show("composer");
-});
-
-/* ---------- unlock ---------- */
-
 const dialog = $("unlock-dialog");
-
-$("unlock-open").addEventListener("click", () => dialog.showModal());
+$("unlock-open").addEventListener("click", () => {
+  setError($("unlock-error"), "");
+  player.pause();
+  dialog.showModal();
+});
 dialog.addEventListener("click", (e) => {
   if (e.target === dialog) dialog.close();
 });
-
-for (const btn of dialog.querySelectorAll(".pay")) {
-  btn.addEventListener("click", async () => {
+for (const button of dialog.querySelectorAll(".pay")) {
+  button.addEventListener("click", async () => {
     const buttons = dialog.querySelectorAll(".pay");
     for (const b of buttons) b.disabled = true;
     try {
-      const job = await postJson(`/api/jobs/${state.doneJob.id}/unlock`, { provider: btn.dataset.provider });
+      await postJson(`/api/jobs/${result.job.id}/unlock`, { provider: button.dataset.provider });
       dialog.close();
-      player.pause();
-      state.busyLabel = "고화질로 다시 만드는 중";
-      setProgress(state.busyLabel);
-      show("progress");
-      trackJob(job);
+      route();
     } catch (err) {
-      dialog.close();
-      showError(err.message);
+      setError($("unlock-error"), err.message);
     } finally {
       for (const b of buttons) b.disabled = false;
     }
   });
 }
 
-/* ---------- misc ---------- */
-
-$("banner-close").addEventListener("click", clearError);
-
 document.addEventListener("click", (e) => {
   const menu = $("menu");
   if (menu.open && !menu.contains(e.target)) menu.open = false;
 });
-
-async function resume() {
-  const id = location.hash.slice(1);
-  if (!/^[a-zA-Z0-9_]+$/.test(id)) return;
-  try {
-    trackJob(await api(`/api/jobs/${id}`));
-  } catch {
-    history.replaceState(null, "", location.pathname);
+document.addEventListener("keydown", (e) => {
+  const menu = $("menu");
+  if (e.key === "Escape" && menu.open) {
+    menu.open = false;
+    menu.querySelector("summary").focus();
   }
-}
+});
 
-renderClips();
-setMusic(null);
-await loadPresets();
-await resume();
+loadPresets();
+syncClips();
+route();

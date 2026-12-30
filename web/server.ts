@@ -1,47 +1,66 @@
 /**
- * 1-Cup MV — Web App Backend (Bun)
- * Bridges browser uploads/demo requests directly to the shared `mva-engine` CLI.
- * Zero AI video generation cost -> $0.04-$0.19 COGS -> coffee-price (₩3,900 / $4.99) 3-Director-Cut studio.
+ * 1-Cup MV — web backend (Bun). Bridges browser uploads / links to the `mva` engine CLI.
  */
 
 import { mkdir, readdir, stat } from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const WEB_DIR = resolve(import.meta.dir);
 const REPO_ROOT = resolve(WEB_DIR, "..");
 const ENGINE_DIR = join(REPO_ROOT, "engine");
+const WORKSPACE_DIR = join(REPO_ROOT, "workspace");
 const PUBLIC_DIR = join(WEB_DIR, "public");
 const DATA_DIR = join(WEB_DIR, "data");
 const JOBS_DIR = join(DATA_DIR, "jobs");
 const DEMO_DIR = join(DATA_DIR, "demo_assets");
 const PORT = Number(process.env.PORT || 3100);
 
+const PROGRESS_PREFIX = "@@mva ";
+const LOG_TAIL_LINES = 60;
+const DEFAULT_PRESET = "kpop_hype_drop";
+const ASPECTS = ["16:9", "9:16", "1:1"];
+const TONES = ["auto", "cinematic", "ironic_meme", "dance_hype"];
+const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+const YOUTUBE_HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"];
+
+interface Progress {
+  stage: string;
+  pct: number;
+  detail: string;
+}
+
 interface JobRecord {
   id: string;
   status: "queued" | "running" | "done" | "error";
-  stage: string;
   createdAt: string;
+  startedAt?: number;
+  progress?: Progress;
   title: string;
   story: string;
   aspect: string;
   preset: string;
   tone: string;
+  duration?: number;
   heroClip?: string;
   keepClipAudio: boolean;
   microLoops: boolean;
-  hasCustomRef: boolean;
+  referenceUrl?: string;
+  /** Local reference video that GET /reference may serve. */
+  referenceFile?: string;
+  canRerender: boolean;
   seed: number;
   rerollCount: number;
+  /** When the current cuts were written; the browser uses it to reload media after a re-render. */
+  renderedAt?: number;
   unlocked: boolean;
-  paymentProvider?: string;
   paymentAmount?: string;
-  manifest?: Record<string, unknown>;
-  directionMd?: string;
+  manifest?: Record<string, any>;
   error?: string;
   paths: {
     jobDir: string;
     clipsDir: string;
-    musicPath: string;
+    /** Local file path or YouTube URL. */
+    music: string;
     refPath?: string;
     outDir: string;
   };
@@ -49,106 +68,165 @@ interface JobRecord {
 
 const jobs = new Map<string, JobRecord>();
 
-async function runMva(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of stream) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split(/\r\n|\n|\r/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) onLine(line);
+  }
+  buffer += decoder.decode();
+  if (buffer) onLine(buffer);
+}
+
+/** Runs the engine. Progress lines are reported as they arrive; other stderr lines are kept as a log tail. */
+async function runMva(args: string[], onProgress?: (p: Progress) => void) {
   const proc = Bun.spawn(["uv", "run", "--directory", ENGINE_DIR, "mva", ...args], {
     stdout: "pipe",
     stderr: "pipe",
+    env: { ...process.env, PYTHONUNBUFFERED: "1" },
   });
-  const [stdout, stderr, code] = await Promise.all([
+  const log: string[] = [];
+  const onLine = (line: string) => {
+    if (line.startsWith(PROGRESS_PREFIX)) {
+      try {
+        const p = JSON.parse(line.slice(PROGRESS_PREFIX.length));
+        onProgress?.({
+          stage: String(p.stage),
+          pct: Math.max(0, Math.min(100, Number(p.pct) || 0)),
+          detail: typeof p.detail === "string" ? p.detail : "",
+        });
+        return;
+      } catch {
+        // A malformed progress line is just another log line.
+      }
+    }
+    if (!line.trim()) return;
+    log.push(line.slice(0, 500));
+    if (log.length > LOG_TAIL_LINES) log.shift();
+  };
+  const [stdout, , code] = await Promise.all([
     new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
+    readLines(proc.stderr, onLine),
     proc.exited,
   ]);
-  return { code, stdout, stderr };
+  return { code, stdout, log: log.join("\n") };
 }
 
-async function ensureDemoAssets(): Promise<{ clipsDir: string; songPath: string; refPath: string }> {
+async function ensureDemoAssets() {
   const songPath = join(DEMO_DIR, "song.wav");
   const refPath = join(DEMO_DIR, "reference.mp4");
   const clipsDir = join(DEMO_DIR, "clips");
   try {
     await stat(songPath);
     await stat(refPath);
-    const files = await readdir(clipsDir);
-    if (files.length >= 4) {
-      return { clipsDir, songPath, refPath };
-    }
+    if ((await readdir(clipsDir)).length >= 4) return { clipsDir, songPath, refPath };
   } catch {
-    // Generate synthetic offline demo assets
+    // Not generated yet.
   }
   await mkdir(DEMO_DIR, { recursive: true });
   const res = await runMva(["demo-assets", DEMO_DIR, "--duration", "16"]);
-  if (res.code !== 0) {
-    throw new Error(`Failed to generate demo assets: ${res.stderr}`);
-  }
+  if (res.code !== 0) throw new Error(res.log || "demo-assets failed");
   return { clipsDir, songPath, refPath };
 }
 
+/** Keeps letters of any script (Korean clip names stay readable), drops path and shell-hostile characters. */
 function safeFileName(name: string, fallback: string): string {
-  const clean = basename(name || fallback).replace(/[^a-zA-Z0-9._-]/g, "_");
-  return clean || fallback;
+  const clean = basename(name || fallback)
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{N}._-]/gu, "_");
+  return clean.replace(/^\.+/, "") || fallback;
 }
 
-async function executeJob(job: JobRecord, previewMode = true): Promise<void> {
+function youtubeUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const u = new URL(value.trim());
+    if (u.protocol !== "https:" || u.port || u.username || u.password) return null;
+    if (!YOUTUBE_HOSTS.includes(u.hostname) || u.pathname === "/") return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * The reference video of a finished job: the uploaded file, or whatever the engine says it analyzed
+ * (e.g. a link it downloaded to OUT/_fetched). Only files under the job, OUT or workspace/ qualify.
+ */
+async function resolveReference(job: JobRecord): Promise<string | undefined> {
+  const { jobDir, outDir, refPath } = job.paths;
+  const ref = job.manifest?.reference;
+  if (ref?.is_preset) return undefined;
+  const ast = await Bun.file(join(outDir, "reference_ast.json"))
+    .json()
+    .catch(() => null);
+  const candidates = [
+    refPath,
+    ref?.source_path,
+    ast?.source_path,
+    ref?.source_name && join(outDir, "_fetched", basename(String(ref.source_name))),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || !VIDEO_EXT.test(candidate)) continue;
+    const target = resolve(outDir, candidate);
+    if (![jobDir, outDir, WORKSPACE_DIR].some((root) => isInside(root, target))) continue;
+    if (await Bun.file(target).exists()) return target;
+  }
+  return undefined;
+}
+
+async function executeJob(job: JobRecord): Promise<void> {
+  const preview = !job.unlocked;
   job.status = "running";
-  job.stage = "Analyzing song beats, drops & reference editing grammar...";
+  job.startedAt = Date.now();
+  job.progress = undefined;
   job.error = undefined;
 
   try {
     await mkdir(job.paths.outDir, { recursive: true });
     const args = [
       "auto",
-      "--clips",
-      job.paths.clipsDir,
-      "--music",
-      job.paths.musicPath,
-      "--title",
-      job.title,
-      "--story",
-      job.story,
-      "--aspect",
-      job.aspect,
-      "--variants",
-      "3",
-      "--seed",
-      String(job.seed),
-      "--tone",
-      job.tone || "cinematic",
-      "--out",
-      job.paths.outDir,
+      "--clips", job.paths.clipsDir,
+      "--music", job.paths.music,
+      "--title", job.title,
+      "--story", job.story,
+      "--aspect", job.aspect,
+      "--variants", "3",
+      "--seed", String(job.seed),
+      "--tone", job.tone,
+      "--out", job.paths.outDir,
     ];
-    if (job.heroClip) {
-      args.push("--hero-clip", job.heroClip);
-    }
-    if (!job.keepClipAudio) {
-      args.push("--no-clip-audio");
-    }
-    if (!job.microLoops) {
-      args.push("--no-micro-loops");
-    }
-    if (job.paths.refPath) {
-      args.push("--reference", job.paths.refPath);
-    } else {
-      args.push("--preset", job.preset);
-    }
-    if (previewMode) {
-      args.push("--preview", "--watermark", "1-Cup MV Preview · Unlock 1080p + NLE");
-    }
-    job.stage = "Indexing clips & directing 3 beat-locked MV cuts...";
-    const res = await runMva(args);
+    const reference = job.paths.refPath ?? job.referenceUrl;
+    if (reference) args.push("--reference", reference);
+    else args.push("--preset", job.preset);
+    if (job.duration) args.push("--duration", String(job.duration));
+    if (job.heroClip) args.push("--hero-clip", job.heroClip);
+    if (!job.keepClipAudio) args.push("--no-clip-audio");
+    if (!job.microLoops) args.push("--no-micro-loops");
+    if (preview) args.push("--preview", "--watermark", "1-Cup MV Preview · Unlock 1080p + NLE");
+    else args.push("--long-edge", "1920");
+
+    const res = await runMva(args, (p) => {
+      job.progress = p;
+    });
     if (res.code !== 0) {
-      throw new Error(res.stderr || res.stdout || `mva exited with code ${res.code}`);
+      throw new Error(res.log || res.stdout.slice(-4000) || `mva exited with code ${res.code}`);
     }
 
-    const manifestFile = Bun.file(join(job.paths.outDir, "manifest.json"));
-    const dirFile = Bun.file(join(job.paths.outDir, "MV_DIRECTION.md"));
-    job.manifest = await manifestFile.json();
-    job.directionMd = (await dirFile.exists()) ? await dirFile.text() : "";
+    job.manifest = await Bun.file(join(job.paths.outDir, "manifest.json")).json();
+    job.referenceFile = await resolveReference(job);
+    job.renderedAt = Date.now();
     job.status = "done";
-    job.stage = previewMode ? "3 Director Cuts ready for preview" : "1080p Masters & NLE timelines unlocked";
   } catch (err) {
     job.status = "error";
-    job.stage = "Failed";
     job.error = err instanceof Error ? err.message : String(err);
   }
 }
@@ -157,25 +235,36 @@ function serializeJob(job: JobRecord) {
   return {
     id: job.id,
     status: job.status,
-    stage: job.stage,
     createdAt: job.createdAt,
+    elapsed: job.status === "running" && job.startedAt ? Math.round((Date.now() - job.startedAt) / 1000) : undefined,
+    progress: job.progress,
     title: job.title,
-    story: job.story,
     aspect: job.aspect,
-    preset: job.preset,
     tone: job.tone,
-    heroClip: job.heroClip,
-    keepClipAudio: job.keepClipAudio,
-    microLoops: job.microLoops,
-    hasCustomRef: job.hasCustomRef,
-    seed: job.seed,
+    hasReference: Boolean(job.paths.refPath || job.referenceUrl || job.referenceFile),
+    referenceReady: Boolean(job.referenceFile),
+    canRerender: job.canRerender,
     rerollCount: job.rerollCount,
+    renderedAt: job.renderedAt,
     unlocked: job.unlocked,
     paymentAmount: job.paymentAmount,
     manifest: job.manifest,
-    directionMd: job.directionMd,
     error: job.error,
   };
+}
+
+function newJobId(): string {
+  return `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function startNewJob(job: JobRecord): Response {
+  jobs.set(job.id, job);
+  void executeJob(job);
+  return Response.json(serializeJob(job), { status: 202 });
+}
+
+function pick(value: unknown, allowed: string[], fallback: string): string {
+  return typeof value === "string" && allowed.includes(value) ? value : fallback;
 }
 
 let cachedPresets: unknown[] | null = null;
@@ -189,286 +278,279 @@ async function loadPresets() {
   return [];
 }
 
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".otio": "application/json; charset=utf-8",
+  ".fcpxml": "application/xml; charset=utf-8",
+  ".edl": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+};
+
 function contentTypeFor(filePath: string): string {
-  const ext = extname(filePath).toLowerCase();
-  const map: Record<string, string> = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".mp4": "video/mp4",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".svg": "image/svg+xml",
-    ".otio": "application/json; charset=utf-8",
-    ".fcpxml": "application/xml; charset=utf-8",
-    ".edl": "text/plain; charset=utf-8",
-    ".md": "text/markdown; charset=utf-8",
-  };
-  return map[ext] || "application/octet-stream";
+  return CONTENT_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
+
+/** File response with single byte-range support, so <video> can seek. */
+async function serveFile(req: Request, path: string, extra: Record<string, string> = {}): Promise<Response> {
+  const file = Bun.file(path);
+  if (!(await file.exists())) return Response.json({ error: "File not found" }, { status: 404 });
+  const size = file.size;
+  const headers: Record<string, string> = { "Content-Type": contentTypeFor(path), "Accept-Ranges": "bytes", ...extra };
+  const match = req.headers.get("range")?.match(/^bytes=(\d*)-(\d*)$/);
+  if (match && (match[1] || match[2])) {
+    const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+    const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+    if (start > end || start >= size) {
+      return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+    }
+    headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    headers["Content-Length"] = String(end - start + 1);
+    return new Response(file.slice(start, end + 1), { status: 206, headers });
+  }
+  headers["Content-Length"] = String(size);
+  return new Response(file, { headers });
 }
 
 await mkdir(JOBS_DIR, { recursive: true });
 
-// Preload any completed CLI/Skill projects in ../workspace/<name>/out so they open directly in the Web UI (#job=<name>)
+// Completed CLI/Skill projects in workspace/<name>/out open directly in the web UI (#<name>).
 async function preloadWorkspaceJobs() {
-  const wsDir = join(REPO_ROOT, "workspace");
-  try {
-    const entries = await readdir(wsDir, { withFileTypes: true });
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const jobDir = join(wsDir, ent.name);
-      const outDir = join(jobDir, "out");
-      const mf = Bun.file(join(outDir, "manifest.json"));
-      if (!(await mf.exists())) continue;
-      const manifest = (await mf.json()) as Record<string, unknown>;
-      const dirFile = Bun.file(join(outDir, "MV_DIRECTION.md"));
+  const entries = await readdir(WORKSPACE_DIR, { withFileTypes: true }).catch(() => []);
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const jobDir = join(WORKSPACE_DIR, ent.name);
+    const outDir = join(jobDir, "out");
+    try {
+      const manifestFile = Bun.file(join(outDir, "manifest.json"));
+      if (!(await manifestFile.exists())) continue;
+      const manifest = await manifestFile.json();
       const files = await readdir(jobDir);
       const audioFile = files.find((f) => /\.(wav|mp3|m4a)$/i.test(f));
       const refFile = files.find((f) => /ref.*\.mp4$/i.test(f));
       const id = ent.name.replace(/[^a-zA-Z0-9_]/g, "_");
-      jobs.set(id, {
+      const job: JobRecord = {
         id,
         status: "done",
-        stage: "1080p Masters & NLE timelines unlocked",
-        createdAt: new Date().toISOString(),
-        title: ent.name === "gangnam_gamst" ? "GAMST STYLE" : ent.name,
-        story: "오빤 감스트 스타일 — 방송 준비부터 관제탑 폭발까지",
-        aspect: "16:9",
-        preset: "kpop_hype_drop",
-        tone: "ironic_meme",
-        heroClip: "gwanjetap",
+        createdAt: new Date(manifestFile.lastModified).toISOString(),
+        title: manifest.title || ent.name,
+        story: "",
+        aspect: pick(manifest.aspect ?? manifest.cuts?.[0]?.aspect, ASPECTS, "16:9"),
+        preset: DEFAULT_PRESET,
+        tone: pick(manifest.tone, TONES, "auto"),
         keepClipAudio: true,
         microLoops: true,
-        hasCustomRef: Boolean(refFile),
+        canRerender: Boolean(audioFile) && files.includes("clips"),
         seed: 42,
+        rerollCount: 0,
+        renderedAt: manifestFile.lastModified,
         unlocked: true,
-        paymentProvider: "local_skill",
         paymentAmount: "Local",
         manifest,
-        directionMd: (await dirFile.exists()) ? await dirFile.text() : "",
         paths: {
           jobDir,
           clipsDir: join(jobDir, "clips"),
-          musicPath: audioFile ? join(jobDir, audioFile) : "",
+          music: audioFile ? join(jobDir, audioFile) : "",
           refPath: refFile ? join(jobDir, refFile) : undefined,
           outDir,
         },
-      });
+      };
+      job.referenceFile = await resolveReference(job);
+      jobs.set(id, job);
+    } catch (err) {
+      console.error(`Skipping workspace project ${ent.name}:`, err);
     }
-  } catch {
-    // workspace directory optional
   }
 }
 await preloadWorkspaceJobs();
+
+async function createDemoJob(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  const demo = await ensureDemoAssets();
+  const id = newJobId();
+  const jobDir = join(JOBS_DIR, id);
+  await mkdir(jobDir, { recursive: true });
+  const refPath = join(jobDir, "ref_demo.mp4");
+  await Bun.write(refPath, Bun.file(demo.refPath));
+
+  return startNewJob({
+    id,
+    status: "queued",
+    createdAt: new Date().toISOString(),
+    title: "",
+    story: "Quiet golden hour departure exploding into midnight neon rhythm",
+    aspect: pick(body.aspect, ASPECTS, "16:9"),
+    preset: DEFAULT_PRESET,
+    tone: "auto",
+    keepClipAudio: true,
+    microLoops: true,
+    canRerender: true,
+    seed: 42,
+    rerollCount: 0,
+    unlocked: false,
+    paths: { jobDir, clipsDir: demo.clipsDir, music: demo.songPath, refPath, outDir: join(jobDir, "out") },
+  });
+}
+
+async function createJob(req: Request): Promise<Response> {
+  const form = await req.formData();
+  const clipFiles = form.getAll("clips").filter((v): v is File => v instanceof File && v.size > 0);
+  const musicFile = form.get("music");
+  const refFile = form.get("reference");
+  const musicLink = String(form.get("musicUrl") ?? "").trim();
+  const referenceLink = String(form.get("referenceUrl") ?? "").trim();
+  const musicUrl = youtubeUrl(musicLink);
+  const referenceUrl = youtubeUrl(referenceLink);
+  const hasMusicFile = musicFile instanceof File && musicFile.size > 0;
+  const hasRefFile = refFile instanceof File && refFile.size > 0;
+
+  const invalid = (error: string) => Response.json({ error }, { status: 400 });
+  if (clipFiles.length === 0) return invalid("내 클립을 하나 이상 넣어 주세요.");
+  if ((musicLink && !musicUrl) || (referenceLink && !referenceUrl)) return invalid("유튜브 링크만 쓸 수 있어요.");
+  if (!hasMusicFile && !musicUrl) return invalid("노래 파일이나 유튜브 링크를 넣어 주세요.");
+
+  const id = newJobId();
+  const jobDir = join(JOBS_DIR, id);
+  const clipsDir = join(jobDir, "clips");
+  await mkdir(clipsDir, { recursive: true });
+
+  const clipNames: string[] = [];
+  for (const [i, clip] of clipFiles.entries()) {
+    const name = `${String(i + 1).padStart(2, "0")}_${safeFileName(clip.name, "clip.mp4")}`;
+    clipNames.push(name);
+    await Bun.write(join(clipsDir, name), clip);
+  }
+
+  let music = musicUrl ?? "";
+  if (hasMusicFile) {
+    music = join(jobDir, `song_${safeFileName(musicFile.name, "song.mp3")}`);
+    await Bun.write(music, musicFile);
+  }
+
+  let refPath: string | undefined;
+  if (hasRefFile) {
+    refPath = join(jobDir, `ref_${safeFileName(refFile.name, "reference.mp4")}`);
+    await Bun.write(refPath, refFile);
+  }
+
+  const hasReference = Boolean(refPath || referenceUrl);
+  const duration = Number(form.get("duration"));
+  const hero = form.get("heroIndex");
+
+  return startNewJob({
+    id,
+    status: "queued",
+    createdAt: new Date().toISOString(),
+    title: String(form.get("title") || "").trim(),
+    story: String(form.get("story") || ""),
+    aspect: pick(form.get("aspect"), ASPECTS, "16:9"),
+    preset: String(form.get("preset") || DEFAULT_PRESET),
+    // With a reference the mood follows the reference.
+    tone: hasReference ? "auto" : pick(form.get("tone"), TONES, "auto"),
+    duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
+    heroClip: hero === null ? undefined : clipNames[Number(hero)],
+    keepClipAudio: form.get("keepClipAudio") !== "false",
+    microLoops: form.get("microLoops") !== "false",
+    referenceUrl: refPath ? undefined : (referenceUrl ?? undefined),
+    canRerender: true,
+    seed: 42,
+    rerollCount: 0,
+    unlocked: false,
+    paths: { jobDir, clipsDir, music, refPath, outDir: join(jobDir, "out") },
+  });
+}
+
 const server = Bun.serve({
   port: PORT,
-  maxRequestBodySize: 512 * 1024 * 1024, // 512MB for local footage drops
+  maxRequestBodySize: 512 * 1024 * 1024, // local footage drops
   async fetch(req) {
     const url = new URL(req.url);
     const { pathname } = url;
 
-    // --- API Routes ---
     if (pathname === "/api/health" && req.method === "GET") {
       return Response.json({ ok: true, service: "1-cup-mv", engine: ENGINE_DIR });
     }
 
     if (pathname === "/api/presets" && req.method === "GET") {
-      const presets = await loadPresets();
-      return Response.json({ presets });
+      return Response.json({ presets: await loadPresets() });
     }
 
-    if (pathname === "/api/jobs/demo" && req.method === "POST") {
+    if ((pathname === "/api/jobs" || pathname === "/api/jobs/demo") && req.method === "POST") {
       try {
-        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-        const demo = await ensureDemoAssets();
-        const id = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const jobDir = join(JOBS_DIR, id);
-        const outDir = join(jobDir, "out");
-        const useRef = body.useDemoReference !== false;
-
-        const job: JobRecord = {
-          id,
-          status: "queued",
-          stage: "Queued demo edit...",
-          createdAt: new Date().toISOString(),
-          title: String(body.title || "Midnight Neon Run"),
-          story: String(body.story || "Quiet golden hour departure exploding into midnight neon rhythm"),
-          aspect: String(body.aspect || "16:9"),
-          preset: String(body.preset || "kpop_hype_drop"),
-          tone: String(body.tone || "cinematic"),
-          heroClip: body.heroClip ? String(body.heroClip) : undefined,
-          keepClipAudio: body.keepClipAudio !== false,
-          microLoops: body.microLoops !== false,
-          hasCustomRef: useRef,
-          seed: Number(body.seed || 42),
-          rerollCount: 0,
-          unlocked: false,
-          paths: {
-            jobDir,
-            clipsDir: demo.clipsDir,
-            musicPath: demo.songPath,
-            refPath: useRef ? demo.refPath : undefined,
-            outDir,
-          },
-        };
-        jobs.set(id, job);
-        void executeJob(job, true);
-        return Response.json(serializeJob(job), { status: 202 });
+        return await (pathname === "/api/jobs" ? createJob(req) : createDemoJob(req));
       } catch (err) {
-        return Response.json({ error: String(err) }, { status: 500 });
+        console.error("Job start failed:", err);
+        return Response.json({ error: "작업을 시작하지 못했어요.", log: String(err) }, { status: 500 });
       }
     }
 
-    if (pathname === "/api/jobs" && req.method === "POST") {
-      try {
-        const form = await req.formData();
-        const clipFiles = form.getAll("clips").filter((v): v is File => v instanceof File && v.size > 0);
-        const musicFile = form.get("music");
-        const refFile = form.get("reference");
+    const jobMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_]+)(?:\/(.+))?$/);
+    if (jobMatch) {
+      const [, id, rest] = jobMatch;
+      const job = jobs.get(id);
+      if (!job) return Response.json({ error: "Job not found" }, { status: 404 });
 
-        if (clipFiles.length === 0) {
-          return Response.json({ error: "Upload at least 1 video clip (or click 'Try Instant Demo')." }, { status: 400 });
+      if (!rest && req.method === "GET") return Response.json(serializeJob(job));
+
+      if ((rest === "reroll" || rest === "retry" || rest === "unlock") && req.method === "POST") {
+        if (job.status === "queued" || job.status === "running") {
+          return Response.json({ error: "아직 만드는 중이에요." }, { status: 409 });
         }
-        if (!(musicFile instanceof File) || musicFile.size === 0) {
-          return Response.json({ error: "Upload a song file (.mp3 or .wav)." }, { status: 400 });
+        if (rest === "unlock") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          job.unlocked = true;
+          job.paymentAmount = body.provider === "paddle_global" ? "$4.99" : "₩3,900";
+        } else {
+          if (!job.canRerender) {
+            return Response.json({ error: "원본 파일이 없어서 다시 만들 수 없어요." }, { status: 409 });
+          }
+          // A retry repeats the failed render; a reroll asks for a different edit.
+          if (rest === "reroll") {
+            job.seed += 17;
+            job.rerollCount += 1;
+          }
         }
-
-        const id = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const jobDir = join(JOBS_DIR, id);
-        const clipsDir = join(jobDir, "clips");
-        const outDir = join(jobDir, "out");
-        await mkdir(clipsDir, { recursive: true });
-
-        for (let i = 0; i < clipFiles.length; i++) {
-          const cf = clipFiles[i];
-          const dest = join(clipsDir, `${String(i + 1).padStart(2, "0")}_${safeFileName(cf.name, `clip_${i + 1}.mp4`)}`);
-          await Bun.write(dest, cf);
-        }
-
-        const musicPath = join(jobDir, safeFileName(musicFile.name, "song.mp3"));
-        await Bun.write(musicPath, musicFile);
-
-        let refPath: string | undefined;
-        if (refFile instanceof File && refFile.size > 0) {
-          refPath = join(jobDir, `ref_${safeFileName(refFile.name, "reference.mp4")}`);
-          await Bun.write(refPath, refFile);
-        }
-
-        const job: JobRecord = {
-          id,
-          status: "queued",
-          stage: "Files uploaded — starting analysis...",
-          createdAt: new Date().toISOString(),
-          title: String(form.get("title") || "My Music Video"),
-          story: String(form.get("story") || ""),
-          aspect: String(form.get("aspect") || "16:9"),
-          preset: String(form.get("preset") || "kpop_hype_drop"),
-          tone: String(form.get("tone") || "cinematic"),
-          heroClip: form.get("heroClip") ? String(form.get("heroClip")) : undefined,
-          keepClipAudio: form.get("keepClipAudio") !== "false",
-          microLoops: form.get("microLoops") !== "false",
-          hasCustomRef: Boolean(refPath),
-          seed: 42,
-          rerollCount: 0,
-          unlocked: false,
-          paths: { jobDir, clipsDir, musicPath, refPath, outDir },
-        };
-        void executeJob(job, true);
+        // Unlocked jobs render clean 1080p masters; others keep the preview watermark.
+        void executeJob(job);
         return Response.json(serializeJob(job), { status: 202 });
-      } catch (err) {
-        return Response.json({ error: String(err) }, { status: 500 });
       }
-    }
 
-    // Job status
-    const jobMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_]+)$/);
-    if (jobMatch && req.method === "GET") {
-      const job = jobs.get(jobMatch[1]);
-      if (!job) return Response.json({ error: "Job not found" }, { status: 404 });
-      return Response.json(serializeJob(job));
-    }
+      if (rest === "reference" && req.method === "GET") {
+        const file = job.referenceFile;
+        if (!file) return Response.json({ error: "No reference video" }, { status: 404 });
+        return serveFile(req, file);
+      }
 
-    // Director Shuffle (Re-roll 3 fresh variations for ~$0.01-$0.03 COGS)
-    const rerollMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_]+)\/reroll$/);
-    if (rerollMatch && req.method === "POST") {
-      const job = jobs.get(rerollMatch[1]);
-      if (!job) return Response.json({ error: "Job not found" }, { status: 404 });
-      if (job.status === "running") {
-        return Response.json({ error: "Job is already rendering." }, { status: 409 });
-      }
-      job.seed += 17;
-      job.rerollCount += 1;
-      void executeJob(job, !job.unlocked);
-      return Response.json(serializeJob(job), { status: 202 });
-    }
-
-    // Coffee-Price Unlock (1-Cup Pass: ₩3,900 Toss KR or $4.99 Paddle Global -> renders clean 1080p + NLE files)
-    const unlockMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_]+)\/unlock$/);
-    if (unlockMatch && req.method === "POST") {
-      const job = jobs.get(unlockMatch[1]);
-      if (!job) return Response.json({ error: "Job not found" }, { status: 404 });
-      const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-      const provider = String(body.provider || "toss_kr");
-      job.unlocked = true;
-      job.paymentProvider = provider;
-      job.paymentAmount = provider === "toss_kr" ? "₩3,900" : "$4.99";
-      // Re-render full clean 1080p masters without preview watermark
-      void executeJob(job, false);
-      return Response.json(serializeJob(job), { status: 202 });
-    }
-
-    // Job artifact downloads / video streaming (MP4, FCPXML, EDL, OTIO, contact sheets)
-    const fileMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_]+)\/files\/(.+)$/);
-    if (fileMatch && req.method === "GET") {
-      const job = jobs.get(fileMatch[1]);
-      if (!job) return Response.json({ error: "Job not found" }, { status: 404 });
-      const rel = decodeURIComponent(fileMatch[2]);
-      const target = resolve(job.paths.outDir, rel);
-      if (!target.startsWith(job.paths.outDir)) {
-        return Response.json({ error: "Invalid path" }, { status: 403 });
-      }
-      const f = Bun.file(target);
-      if (!(await f.exists())) {
-        return Response.json({ error: "File not found" }, { status: 404 });
-      }
-      // Restrict NLE exports (.fcpxml/.edl/.otio) until unlocked
-      const ext = extname(target).toLowerCase();
-      if ([".fcpxml", ".edl", ".otio"].includes(ext) && !job.unlocked) {
-        return Response.json({ error: "Unlock 1-Cup Pass (₩3,900 / $4.99) to download NLE timelines." }, { status: 402 });
-      }
-      const headers: Record<string, string> = {
-        "Content-Type": contentTypeFor(target),
-        "Accept-Ranges": "bytes",
-      };
-      if (url.searchParams.get("download") === "1") {
-        headers["Content-Disposition"] = `attachment; filename="${basename(target)}"`;
-      }
-      const size = f.size;
-      const rangeHeader = req.headers.get("range");
-      if (rangeHeader && rangeHeader.startsWith("bytes=")) {
-        const [startStr, endStr] = rangeHeader.slice(6).split("-");
-        const start = startStr ? Math.max(0, Number.parseInt(startStr, 10)) : 0;
-        const end = endStr ? Math.min(size - 1, Number.parseInt(endStr, 10)) : size - 1;
-        if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < size) {
-          headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
-          headers["Content-Length"] = String(end - start + 1);
-          return new Response(f.slice(start, end + 1), { status: 206, headers });
+      if (rest?.startsWith("files/") && req.method === "GET") {
+        const target = resolve(job.paths.outDir, decodeURIComponent(rest.slice("files/".length)));
+        if (!isInside(job.paths.outDir, target)) return Response.json({ error: "Invalid path" }, { status: 403 });
+        if ([".fcpxml", ".edl", ".otio"].includes(extname(target).toLowerCase()) && !job.unlocked) {
+          return Response.json({ error: "Unlock to download NLE timelines." }, { status: 402 });
         }
+        const download = url.searchParams.get("download") === "1";
+        return serveFile(
+          req,
+          target,
+          download ? { "Content-Disposition": `attachment; filename="${encodeURIComponent(basename(target))}"` } : {},
+        );
       }
-      headers["Content-Length"] = String(size);
-      return new Response(f, { headers });
     }
 
-    // --- Static Public Assets ---
-    const staticPath = pathname === "/" ? "/index.html" : pathname;
-    const resolvedStatic = resolve(PUBLIC_DIR, "." + staticPath);
-    if (resolvedStatic.startsWith(PUBLIC_DIR)) {
-      const file = Bun.file(resolvedStatic);
-      if (await file.exists()) {
-        return new Response(file, { headers: { "Content-Type": contentTypeFor(resolvedStatic) } });
-      }
+    const staticPath = resolve(PUBLIC_DIR, `.${pathname === "/" ? "/index.html" : pathname}`);
+    if (isInside(PUBLIC_DIR, staticPath) && (await Bun.file(staticPath).exists())) {
+      return new Response(Bun.file(staticPath), { headers: { "Content-Type": contentTypeFor(staticPath) } });
     }
 
     return new Response("Not Found", { status: 404 });
