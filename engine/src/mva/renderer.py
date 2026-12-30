@@ -52,16 +52,32 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, limit: float) -> str:
     return "\n".join(lines[:3])
 
 
-def _overlay_png(size: tuple[int, int], lyric: str, title: tuple[str, str] | None, corner: str | None, out: Path) -> None:
+_SUNG = (255, 255, 255, 255)
+_AHEAD = (255, 255, 255, 120)
+
+
+def _overlay_png(size: tuple[int, int], lyric: str, sung: int, title: tuple[str, str] | None, corner: str | None, out: Path) -> None:
+    """Transparent overlay. Lyric words already sung are bright, the rest of the line is dimmed, karaoke style."""
     width, height = size
     img = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     unit = min(width, height)
     if lyric:
         font = _font(int(unit * 0.058))
-        text = _wrap(draw, lyric, font, width * 0.86)
-        draw.multiline_text((width / 2, height * (0.93 if width >= height else 0.80)), text, font=font, anchor="md", align="center",
-                            fill="white", stroke_width=max(2, unit // 240), stroke_fill=(0, 0, 0, 235))
+        rows = _wrap(draw, lyric, font, width * 0.86).split("\n")
+        stroke = max(2, unit // 240)
+        gap = int(unit * 0.058 * 1.25)
+        bottom = height * (0.93 if width >= height else 0.80)
+        space = draw.textlength(" ", font=font)
+        n = 0
+        for r, row in enumerate(rows):
+            y = bottom - (len(rows) - 1 - r) * gap
+            x = (width - draw.textlength(row, font=font)) / 2
+            for word in row.split(" "):
+                colour = _SUNG if n < sung else _AHEAD
+                draw.text((x, y), word, font=font, anchor="ld", fill=colour, stroke_width=stroke, stroke_fill=(0, 0, 0, 235 if n < sung else 150))
+                x += draw.textlength(word, font=font) + space
+                n += 1
     if title:
         x, y = width * 0.05, height * 0.06
         draw.text((x, y), title[0][:40], font=_font(int(unit * 0.062)), fill="white", stroke_width=max(1, unit // 360), stroke_fill=(0, 0, 0, 200))
@@ -85,7 +101,9 @@ def _grade(source: Palette, target: Palette) -> str:
 
 def _filters(seg: TimelineSegment, timeline: TimelineIR, width: int, height: int) -> str:
     c = seg.crop_box
-    parts = [
+    # delogo fills the box from its border; it must run on the source frame, before crop and scale.
+    parts = [f"delogo=x={max(1, x)}:y={max(1, y)}:w={w}:h={h}" for x, y, w, h in seg.logos]
+    parts += [
         f"crop=w=iw*{c.w:.5f}:h=ih*{c.h:.5f}:x=iw*{c.x:.5f}:y=ih*{c.y:.5f}",
         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}",
         f"setpts=(PTS-STARTPTS)/{seg.speed:.4f}",
@@ -128,7 +146,7 @@ def _overlay_track(timeline: TimelineIR, size: tuple[int, int], corner: str | No
     title = timeline.titles[0] if timeline.titles else None
     marks = {0.0, total}
     for item in timeline.lyrics:
-        marks |= {item.start, item.end}
+        marks |= {item.start, item.end, *(w.start for w in item.words)}
     if title:
         marks |= {title.start, title.start + title.duration}
     edges = sorted({round(round(min(m, total) * timeline.fps) / timeline.fps, 5) for m in marks})
@@ -136,14 +154,16 @@ def _overlay_track(timeline: TimelineIR, size: tuple[int, int], corner: str | No
     rows: list[str] = []
     for a, b in zip(edges[:-1], edges[1:]):
         mid = (a + b) / 2
-        lyric = next((ln.text for ln in timeline.lyrics if ln.start <= mid < ln.end), "")
+        line = next((ln for ln in timeline.lyrics if ln.start <= mid < ln.end), None)
+        lyric = line.text if line else ""
+        sung = sum(1 for w in line.words if w.start <= mid) if line and line.words else len(lyric.split())
         head = (title.text, title.subtitle) if title and title.start <= mid < title.start + title.duration else None
-        key = (lyric, head)
+        key = (lyric, sung, head)
         if key not in stills:
             stills[key] = tmp / f"text_{len(stills):04d}.png"
-            _overlay_png(size, lyric, head, corner, stills[key])
+            _overlay_png(size, lyric, sung, head, corner, stills[key])
         rows += [f"file '{stills[key].as_posix()}'", f"duration {b - a:.5f}"]
-    if not corner and not any(lyric or head for lyric, head in stills):
+    if not corner and not any(lyric or head for lyric, _, head in stills):
         return None
     rows.append(rows[-2])
     listing = tmp / "text.ffconcat"

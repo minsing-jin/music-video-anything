@@ -590,6 +590,8 @@ form.addEventListener("submit", (e) => {
   data.append("story", fields.story.value.trim());
   data.append("keepClipAudio", String(fields.keepClipAudio.checked));
   data.append("microLoops", String(fields.microLoops.checked));
+  data.append("subtitles", String(fields.subtitles.checked));
+  if (fields.subtitles.checked && fields.lyrics.value.trim()) data.append("lyrics", fields.lyrics.value.trim());
   if (heroClip && clips.length > 1) data.append("heroIndex", String(clips.indexOf(heroClip)));
 
   start("파일 올리는 중", () => upload(data));

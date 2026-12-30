@@ -84,7 +84,7 @@ uv run mva auto \
   --out ./workspace/out
 ```
 
-첫 실행은 영상 인식 모델(약 380MB)과 가사 모델(약 1.6GB)을 한 번 내려받습니다. 가사가 필요 없으면 `--no-lyrics`.
+첫 실행은 영상 인식 모델(약 380MB)과 가사 모델(약 1.6GB)을 한 번 내려받습니다. 가사를 정확히 넣으려면 한 줄씩 적은 텍스트 파일을 `--lyrics lyrics.txt`로 주고, 자막이 필요 없으면 `--no-lyrics`.
 
 출력물:
 - `cuts/cut_01_reference.mp4`: 레퍼런스의 순서·길이·색을 그대로 따른 컷

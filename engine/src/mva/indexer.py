@@ -172,6 +172,36 @@ def _without_inset(crop: CropBox, inset: tuple[float, float, float, float] | Non
     return CropBox(x=a, y=b, w=c - a, h=d - b, note=f"{crop.note} inset removed".strip())
 
 
+def _logos(frames: np.ndarray) -> list[CropBox]:
+    """Text-like marks whose strokes stay sharp in place while the footage under them changes (broadcaster logos).
+
+    A translucent logo over a still background cannot be told from the room itself and is not found.
+    """
+    from scipy import ndimage
+
+    step = max(1, int(CURVE_FPS))
+    g = frames[::step].astype(np.float32).mean(3) / 255.0
+    if len(g) < 6:
+        return []
+    _, h, w = g.shape
+    e = np.maximum(np.abs(np.diff(g, axis=2))[:, :-1, :], np.abs(np.diff(g, axis=1))[:, :, :-1])
+    still = (e > 0.10).mean(0) > 0.9
+    around = ndimage.uniform_filter(g.std(0)[:-1, :-1], 15) > 0.05
+    mask = still & around
+    labels, _ = ndimage.label(ndimage.binary_dilation(mask, iterations=3))
+    found: list[CropBox] = []
+    for s in ndimage.find_objects(labels):
+        bh, bw = s[0].stop - s[0].start, s[1].stop - s[1].start
+        edge = s[0].start < 0.22 * h or s[0].stop > 0.78 * h
+        if 0.04 * w < bw < 0.45 * w and bh < 0.2 * h and bw > 1.5 * bh and mask[s].mean() > 0.12 and edge:
+            # Stroke detection misses a logo's thin first and last letters, so the box is widened sideways.
+            pad_x, pad_y = max(3, bw // 6), 2
+            x0, y0 = max(0, s[1].start - pad_x), max(0, s[0].start - pad_y)
+            x1, y1 = min(w, s[1].stop + pad_x), min(h, s[0].stop + pad_y)
+            found.append(CropBox(x=x0 / w, y=y0 / h, w=(x1 - x0) / w, h=(y1 - y0) / h, note="logo"))
+    return found
+
+
 def index_single_clip(path: Path, clip_id: str, sheets_dir: Path | None = None) -> tuple[IndexedClip, np.ndarray]:
     """Index one file. Returns the clip and the unit embedding of each of its moments."""
     info = probe_media(path)
@@ -287,6 +317,7 @@ def index_single_clip(path: Path, clip_id: str, sheets_dir: Path | None = None) 
         motion_curve=[round(float(v), 5) for v in motion],
         accent_curve=[round(float(v), 5) for v in accent],
         mouth_curve=[round(float(v), 5) for v in mouth],
+        logos=_logos(frames),
     )
     return clip, embeddings
 

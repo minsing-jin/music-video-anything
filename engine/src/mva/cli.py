@@ -27,7 +27,7 @@ from .validator import validate_and_repair_timeline
 
 _MAX_REFERENCE_SECONDS = 240
 # Bump when analysis output changes, so an old out/ folder is not reused.
-_ANALYSIS_VERSION = "6"
+_ANALYSIS_VERSION = "8"
 
 
 def _write_json(path: Path, data: object) -> None:
@@ -94,7 +94,8 @@ def _cmd_demo_assets(args: argparse.Namespace) -> int:
 def _cmd_analyze_audio(args: argparse.Namespace) -> int:
     out = Path(args.out)
     music = fetch_audio_url(args.music, out.parent / "_fetched", max_seconds=args.max_seconds) if is_url(args.music) else args.music
-    song = analyze_audio(music, max_seconds=args.max_seconds, transcribe_lyrics=not args.no_lyrics)
+    official = Path(args.lyrics).read_text(encoding="utf-8") if args.lyrics else None
+    song = analyze_audio(music, max_seconds=args.max_seconds, transcribe_lyrics=not args.no_lyrics, official_lyrics=official)
     _write_json(out, song.model_dump())
     _print_json({"out": str(out), "bpm": song.bpm, "duration": song.duration, "drops": song.drops, "lyric_lines": len(song.lyrics), "sections": [s.label for s in song.sections], "mood": song.mood.model_dump()})
     return 0
@@ -197,9 +198,10 @@ def _analyze_all(args: argparse.Namespace, out_dir: Path) -> tuple[AudioMap, Ref
 
     _progress("listen", 2, "노래 듣는 중")
     music = Path(fetch_audio_url(args.music, fetched, max_seconds=args.duration) if is_url(args.music) else args.music).resolve()
+    official = Path(args.lyrics).read_text(encoding="utf-8") if args.lyrics else None
     song = cached(
-        "song", AudioMap, out_dir / "audio_map.json", _fingerprint(music, args.duration, args.no_lyrics),
-        lambda: analyze_audio(music, max_seconds=args.duration, transcribe_lyrics=not args.no_lyrics),
+        "song", AudioMap, out_dir / "audio_map.json", _fingerprint(music, args.duration, args.no_lyrics, official),
+        lambda: analyze_audio(music, max_seconds=args.duration, transcribe_lyrics=not args.no_lyrics, official_lyrics=official),
     )
 
     _progress("watch", 18, "레퍼런스 보는 중")
@@ -384,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-o", "--out", default="audio_map.json")
     sp.add_argument("--max-seconds", type=float, default=None)
     sp.add_argument("--no-lyrics", action="store_true")
+    sp.add_argument("--lyrics", default=None, help="Text file with the song's lyrics, one line per row")
     sp.set_defaults(func=_cmd_analyze_audio)
 
     sp = sub.add_parser("analyze-ref", help="Shots, recurring scenes, mood, and colour of a reference video")
@@ -444,7 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--preview", action="store_true", help="Fast low-resolution render")
     sp.add_argument("--watermark", default=None)
     sp.add_argument("--skip-render", action="store_true")
-    sp.add_argument("--no-lyrics", action="store_true")
+    sp.add_argument("--no-lyrics", action="store_true", help="No subtitles")
+    sp.add_argument("--lyrics", default=None, help="Text file with the song's lyrics, one line per row; shown on the sung timing")
     sp.set_defaults(func=_cmd_auto)
     return p
 

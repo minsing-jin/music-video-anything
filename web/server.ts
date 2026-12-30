@@ -44,6 +44,10 @@ interface JobRecord {
   heroClip?: string;
   keepClipAudio: boolean;
   microLoops: boolean;
+  /** Burn sung lyrics into the video. */
+  subtitles: boolean;
+  /** Lyrics the user pasted; shown on the sung timing instead of the transcription. */
+  lyrics?: string;
   referenceUrl?: string;
   /** Local reference video that GET /reference may serve. */
   referenceFile?: string;
@@ -211,6 +215,12 @@ async function executeJob(job: JobRecord): Promise<void> {
     if (job.heroClip) args.push("--hero-clip", job.heroClip);
     if (!job.keepClipAudio) args.push("--no-clip-audio");
     if (!job.microLoops) args.push("--no-micro-loops");
+    if (!job.subtitles) args.push("--no-lyrics");
+    else if (job.lyrics) {
+      const lyricsFile = join(job.paths.jobDir, "lyrics.txt");
+      await Bun.write(lyricsFile, job.lyrics);
+      args.push("--lyrics", lyricsFile);
+    }
     if (preview) args.push("--preview", "--watermark", "1-Cup MV Preview · Unlock 1080p + NLE");
     else args.push("--long-edge", "1920");
 
@@ -352,6 +362,7 @@ async function preloadWorkspaceJobs() {
         tone: pick(manifest.tone, TONES, "auto"),
         keepClipAudio: true,
         microLoops: true,
+        subtitles: true,
         canRerender: Boolean(audioFile) && files.includes("clips"),
         seed: 42,
         rerollCount: 0,
@@ -396,6 +407,7 @@ async function createDemoJob(req: Request): Promise<Response> {
     tone: "auto",
     keepClipAudio: true,
     microLoops: true,
+    subtitles: true,
     canRerender: true,
     seed: 42,
     rerollCount: 0,
@@ -463,6 +475,8 @@ async function createJob(req: Request): Promise<Response> {
     heroClip: hero === null ? undefined : clipNames[Number(hero)],
     keepClipAudio: form.get("keepClipAudio") !== "false",
     microLoops: form.get("microLoops") !== "false",
+    subtitles: form.get("subtitles") !== "false",
+    lyrics: String(form.get("lyrics") ?? "").trim().slice(0, 8000) || undefined,
     referenceUrl: refPath ? undefined : (referenceUrl ?? undefined),
     canRerender: true,
     seed: 42,

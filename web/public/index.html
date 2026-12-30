@@ -129,6 +129,14 @@
                 <input type="text" class="field" name="story" maxlength="200" autocomplete="off" placeholder="예: 퇴근길이 밤의 무대로">
               </label>
               <label class="check">
+                <input type="checkbox" name="subtitles" checked>
+                <span>가사 자막</span>
+              </label>
+              <label class="stack" id="lyrics-field">
+                <span>가사 붙여넣기</span>
+                <textarea class="field" name="lyrics" rows="5" maxlength="8000" spellcheck="false" placeholder="정확한 가사를 한 줄씩 붙여넣으면 부른 타이밍에 맞춰 그대로 나옵니다. 비우면 자동으로 받아씁니다."></textarea>
+              </label>
+              <label class="check">
                 <input type="checkbox" name="keepClipAudio" checked>
                 <span>원본 목소리 살리기</span>
               </label>

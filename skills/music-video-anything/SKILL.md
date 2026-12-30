@@ -34,6 +34,8 @@ Ask only when the answer is not obvious:
 
 If the reference is itself a music video for the same recording, use that recording as the song: cut times then match frame for frame. The engine detects this on its own.
 
+For exact subtitles, ask for the lyrics and save them one line per row to a text file; pass it with `--lyrics <file>`. The engine shows that text on the sung timing and leaves out rows that are not sung. Without it, subtitles are transcribed and may contain mistakes.
+
 ## 2. Run
 
 ```bash

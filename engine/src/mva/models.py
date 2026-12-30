@@ -16,10 +16,17 @@ LoopMode = Literal["none", "ping_pong", "forward_loop"]
 AspectRatio = Literal["16:9", "9:16", "1:1"]
 
 
+class LyricWord(BaseModel):
+    start: float = Field(ge=0.0)
+    end: float = Field(gt=0.0)
+    text: str
+
+
 class LyricLine(BaseModel):
     start: float = Field(ge=0.0)
     end: float = Field(gt=0.0)
     text: str
+    words: list[LyricWord] = Field(default_factory=list)
 
 
 class AudioSection(BaseModel):
@@ -66,8 +73,8 @@ class CropBox(BaseModel):
 
     x: float = Field(default=0.0, ge=0.0, le=1.0)
     y: float = Field(default=0.0, ge=0.0, le=1.0)
-    w: float = Field(default=1.0, gt=0.05, le=1.0)
-    h: float = Field(default=1.0, gt=0.05, le=1.0)
+    w: float = Field(default=1.0, gt=0.0, le=1.0)
+    h: float = Field(default=1.0, gt=0.0, le=1.0)
     note: str = ""
 
 
@@ -185,6 +192,7 @@ class IndexedClip(BaseModel):
     motion_curve: list[float] = Field(default_factory=list)
     accent_curve: list[float] = Field(default_factory=list)
     mouth_curve: list[float] = Field(default_factory=list)
+    logos: list[CropBox] = Field(default_factory=list, description="Burned-in logos that stay put over changing footage, normalized.")
 
 
 class ClipIndex(BaseModel):
@@ -210,6 +218,7 @@ class TimelineSegment(BaseModel):
     speed: float = Field(default=1.0, ge=0.75, le=1.35)
     loop_mode: LoopMode = "none"
     loop_cycle_sec: float = Field(default=0.0, ge=0.0, description="Source seconds in one loop pass.")
+    logos: list[tuple[int, int, int, int]] = Field(default_factory=list, description="Logo boxes to paint out, source pixels (x, y, w, h).")
     blackout: bool = False
     punch_in_audio: bool = False
     is_hero_motif: bool = False

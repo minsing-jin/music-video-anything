@@ -577,6 +577,7 @@ def _same_motif(a: Slot, b: Slot) -> bool:
     return colour < 0.06 and float(unpack(a.shot.embedding) @ unpack(b.shot.embedding)) > 0.95
 
 
+
 def _place(
     slots: list[Slot],
     cast: dict[str, int],
@@ -659,6 +660,10 @@ def _place(
                 src_in=src_in,
                 src_out=src_out,
                 crop_box=_frame_crop(pick.moment, clip, slot, aspect),
+                logos=[
+                    (round(b.x * clip.width), round(b.y * clip.height), max(2, round(b.w * clip.width)), max(2, round(b.h * clip.height)))
+                    for b in clip.logos
+                ],
                 speed=pick.speed,
                 loop_mode=loop,
                 loop_cycle_sec=cycle,

@@ -129,7 +129,9 @@ def _track_beats(y: np.ndarray, duration: float) -> tuple[list[float], float]:
     return [round(b, 4) for b in beats if 0.0 <= b < duration - 0.04], round(bpm, 2)
 
 
-def analyze_audio(audio_path: str | Path, max_seconds: float | None = None, transcribe_lyrics: bool = False) -> AudioMap:
+def analyze_audio(
+    audio_path: str | Path, max_seconds: float | None = None, transcribe_lyrics: bool = False, official_lyrics: str | None = None
+) -> AudioMap:
     """Analyze song BPM, beat grid, downbeats, true drops, vocal activity curve, optional lyrics, and sections."""
     p = Path(audio_path).resolve()
     info = probe_media(p)
@@ -186,7 +188,7 @@ def analyze_audio(audio_path: str | Path, max_seconds: float | None = None, tran
     curve_v = np.interp(curve_t, times, uniform_filter1d(comb, size=9))
     vocal_v = np.interp(curve_t, times[: vocal_norm.size], vocal_norm)
 
-    lyrics: list[LyricLine] = transcribe_song_lyrics(p, max_seconds=duration) if transcribe_lyrics else []
+    lyrics: list[LyricLine] = transcribe_song_lyrics(p, max_seconds=duration, official=official_lyrics) if transcribe_lyrics else []
 
     return AudioMap(
         source_path=str(p),

@@ -147,3 +147,14 @@ def test_render_keeps_cuts_on_the_planned_frame_and_exports_open(demo: SimpleNam
     spine = ET.fromstring(export_fcpxml(tl, tmp_path / "out.fcpxml").read_bytes()).find(".//spine")
     assert spine is not None and len(spine) == len(tl.segments)
     assert export_edl(tl, tmp_path / "out.edl").read_text(encoding="utf-8").count(" V     C ") == len(tl.segments)
+
+
+def test_pasted_lyrics_take_the_sung_timing() -> None:
+    from mva.lyrics import align_lyrics
+    from mva.models import LyricWord
+
+    heard = [LyricWord(start=t, end=t + 0.4, text=w) for t, w in [(1.0, "낮에는"), (1.5, "따사로운"), (2.1, "인간적인"), (2.7, "여짜"), (5.0, "커피"), (5.5, "한잔의")]]
+    lines = align_lyrics(heard, "낮에는 따사로운 인간적인 여자\n이 줄은 부르지 않음\n커피 한잔의 여유를")
+    assert [ln.text for ln in lines] == ["낮에는 따사로운 인간적인 여자", "커피 한잔의 여유를"]
+    assert lines[0].start == pytest.approx(1.0) and lines[1].start == pytest.approx(5.0)
+    assert align_lyrics(heard, "전혀 다른 노래의 가사\n완전히 다른 줄") == []
