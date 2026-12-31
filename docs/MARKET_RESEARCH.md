@@ -5,8 +5,8 @@
 ## 1. 핵심 시장 발견 (Executive Summary)
 
 1. **"AI 영상 생성" vs "기존 영상 편집"의 구조적 격차**
-   - 생성형 AI MV 시장(Suno Visuals, Neural Frames, Kaiber, Tapemoon)은 3분 1편에 `$12.50~$60+`가 들고, 사용자 불만의 31.9%~75%가 **실패 재시도 크레딧 소진**과 **구독 함정**에서 발생한다.
-   - 반면 **기존 보유 영상 → 스토리형 MV 자동 편집**은 API 원가가 **~$0.04~$0.25(₩55~₩350)**로 100~400배 저렴하면서도, 실제 촬영본/폰 영상/매드무비 소스를 쓰므로 "AI 슬롭" 반발과 디퓨전 저작권 소송에서 자유롭다.
+   - 생성형 AI MV 시장(Suno Visuals, Neural Frames, Kaiber, Tapemoon)은 3분 1편에 `$12.50~$60+`가 들고, 사용자 불만의 31.9%\~75%가 **실패 재시도 크레딧 소진**과 **구독 함정**에서 발생한다.
+   - 반면 **기존 보유 영상 → 스토리형 MV 자동 편집**은 API 원가가 **\~$0.04\~$0.25(₩55\~₩350)**로 100\~400배 저렴하면서도, 실제 촬영본/폰 영상/매드무비 소스를 쓰므로 "AI 슬롭" 반발과 디퓨전 저작권 소송에서 자유롭다.
 2. **전 세계 7개 권역에 상용 승자가 비어 있는 정확한 화이트스페이스**
    - 상용 시장은 **기계적 비트 스냅(CapCut AutoCut, Onset Engine, Rotor Videos)**과 **말편집 전용(Cutback, Descript, OpusClip, Eddie AI)**으로 양분돼 있다.
    - **"레퍼런스 영상의 편집 문법 추출 + 내 클립 의미 이해 + 기승전결 스토리 MV 자동 편집 + NLE 타임라인 내보내기"**를 끝까지 통합한 상용 제품은 북미·유럽·한국·일본·중국·인도/동남아·남미/중동/아프리카 어디에도 지배적 승자가 없다.
@@ -19,13 +19,13 @@
 
 | 지역 | 대표 서비스/도구 | 강점 | 공백(우리의 기회) |
 |---|---|---|---|
-| **북미** | Onset Engine ($79), CapCut AutoCut, GoPro Quik, Filmora, Eddie AI, OpusClip ($50M+ ARR), Descript ($55M ARR), aimusicvideoeditor ($1.32~$1.80) | 비트 컷(Onset)과 대사 러프컷(Eddie/OpusClip)이 성숙 | 두 진영이 분리됨; 레퍼런스 문법 기반 스토리 MV 편집기 부재 |
+| **북미** | Onset Engine ($79), CapCut AutoCut, GoPro Quik, Filmora, Eddie AI, OpusClip ($50M+ ARR), Descript ($55M ARR), aimusicvideoeditor ($1.32\~$1.80) | 비트 컷(Onset)과 대사 러프컷(Eddie/OpusClip)이 성숙 | 두 진영이 분리됨; 레퍼런스 문법 기반 스토리 MV 편집기 부재 |
 | **유럽** | Rotor Videos (영국, 100만+ 아티스트, $6.3M 투자 후 파산→LyricFind $1.64M 매각), VEED, Videobolt, Renderforest | 음악 전용 포지셔닝(Rotor) 및 템플릿 규모 | 고정 스타일·템플릿 의존, NLE 내보내기 부재, 월구독 이탈 문제 |
 | **한국** | Cutback & Selects (Claude/Codex 공식 MCP 연동), Vrew, Shoplive Clip Maker | 한국어 말편집·MCP 에이전트 연동 선도 | **기존 클립→MV 전용 한국 자체 도구 부재** |
 | **일본** | **Versegen** (무료 로컬 Apple Silicon Mac 앱), Claude Code + Suno MCP + HyperFrames 音ハメ 워크플로 | 로컬 보안(미발매 음원 보호), 립싱크 입모양 감지, FCPXML/EDL | Mac 전용, 레퍼런스 영상 문법 복제·스토리 아크·웹 경험 부재 |
 | **중국** | 剪映(Jianying), 快影(Kuaiying), 必剪(Bcut — 양축 비트 정렬 `疯狂踩点`) | 압도적 모바일 비트 스냅·속도램프 생태계 | 현지 분석에서도 **L3 서사/감정 아크 편집과 불량 테이크 선별 한계** 지적 |
 | **인도·동남아** | mAst Lite (인도 5천만+ DL), VibeCut (Rust+MCP) | 모바일 템플릿 대중성 | 고정 슬롯 템플릿 전용, 레퍼런스 역설계 없음 |
-| **남미·중동·아프리카** | **TONTRIA Motion Studio** (우루과이 인디 레이블 출신, ~$23/MV, FCPXML/OTIO) | 실제 촬영본 기반 MV 편집 + 립싱크 + NLE 출력 최강 | 고정 4종 스타일(레퍼런스 복제 없음), 건당 ~$23로 진입장벽 높음; 중동/아프리카 자체 SaaS 부재 |
+| **남미·중동·아프리카** | **TONTRIA Motion Studio** (우루과이 인디 레이블 출신, \~$23/MV, FCPXML/OTIO) | 실제 촬영본 기반 MV 편집 + 립싱크 + NLE 출력 최강 | 고정 4종 스타일(레퍼런스 복제 없음), 건당 \~$23로 진입장벽 높음; 중동/아프리카 자체 SaaS 부재 |
 
 ---
 
@@ -34,7 +34,7 @@
 | 프로젝트 | 스타 / 라이선스 | 차용할 핵심 설계 |
 |---|---|---|
 | [`Pranav-Conova/video-reverse-engineer` (`editast`)](https://github.com/Pranav-Conova/video-reverse-engineer) | 19★ / MIT | 레퍼런스 영상 → JSON Edit AST + 규칙 추론(`cut_every_n_beats`, `pacing_accelerates_at_drop`) + `--fit` 비트 맞춤 |
-| [`renjithrrkj/vidx`](https://github.com/renjithrrkj/vidx) | 1★ / MIT | 로컬 1회 인덱싱 + 4×4 타임스탬프 컨택트 시트(`peek`)로 에이전트 토큰 **6~18× 절감** + 샷 단위 캐싱 |
+| [`renjithrrkj/vidx`](https://github.com/renjithrrkj/vidx) | 1★ / MIT | 로컬 1회 인덱싱 + 4×4 타임스탬프 컨택트 시트(`peek`)로 에이전트 토큰 **6\~18× 절감** + 샷 단위 캐싱 |
 | [`dhia-eddine-mahdaoui/eisencut`](https://github.com/dhia-eddine-mahdaoui/eisencut) | 0★ (63커밋) / MIT | 음원(`song.py`) + 샷 품질(`study`) + 감독(`director.py`) + 보정(`polish.py`) + 자동 검수(`review.py`) 5단계 파이프라인 |
 | [`aariz51/promo-video-skill`](https://github.com/aariz51/promo-video-skill) & [`VoMinhKhoii/motion-graphic-skill`](https://github.com/VoMinhKhoii/motion-graphic-skill) | MIT | `CREATIVE_DIRECTION.md`로 레퍼런스 추론을 문서화하고, 렌더 전 스토리보드 승인 게이트를 두는 Agent Skill UX |
 | [`heygen-com/hyperframes`](https://github.com/heygen-com/hyperframes) | 115k★ / Apache-2.0 | 상업 라이선스 제약 없는 결정론적 HTML/CSS/FFmpeg 타이틀·가사 오버레이 전략 |
